@@ -258,8 +258,8 @@
         <button class="qbtn" type="button" data-qtog="eyes"><span class="qdot" style="background:#38a8ff;color:#38a8ff"></span>Eyes</button>
         <button class="qbtn" type="button" data-qtog="hands"><span class="qdot" style="background:#d9f0ff;color:#d9f0ff"></span>Hands</button>
         <span class="qsep"></span>
-        <button class="qbtn" type="button" id="qStyleBtn" title="Switch between X-ray and Solid look">X-ray</button>
-        <button class="qbtn" type="button" id="qDuoBtn" title="Switch between 2-person Duo mode and faster 1-person Solo mode">2P</button>
+        <button class="qbtn" type="button" id="qStyleBtn" title="Switch between X-ray and Solid look">Solid</button>
+        <button class="qbtn" type="button" id="qDuoBtn" title="Cycle people tracking: Auto (fast 1P + auto-detects 2nd person), 1P, or 2P">Auto</button>
         <button class="qbtn" type="button" id="qSnapBtn" title="Instantly re-snap anatomy size &amp; alignment to your face">⌖ Snap</button>
       </div>
       <div id="intro">
@@ -418,7 +418,14 @@
         </summary>
         <div class="acc-body" style="padding-top:8px">
           <label class="sw" title="Automatically scales &amp; proportions each skull to match each person's exact face size"><span>Auto-size &amp; snap to face</span><input type="checkbox" id="autoFit"></label>
-          <label class="sw" title="Track up to 2 faces and 4 hands at once"><span>Track 2 people (Duo mode)</span><input type="checkbox" id="duoMode"></label>
+          <div class="row">
+            <label for="peopleMode">People</label>
+            <select id="peopleMode">
+              <option value="auto">Auto (1P → 2P)</option>
+              <option value="1">1 person (Fastest)</option>
+              <option value="2">2 people (Always)</option>
+            </select>
+          </div>
           <div class="fitgrid">
             <div class="fititem"><div class="flbl"><span>Size</span><b id="fsv"></b></div><input id="fs" type="range" min="0.7" max="1.4" step="0.005"></div>
             <div class="fititem"><div class="flbl"><span>Width</span><b id="fwv"></b></div><input id="fw" type="range" min="0.8" max="1.25" step="0.005"></div>
@@ -468,18 +475,19 @@ const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 const MODELS = "https://storage.googleapis.com/mediapipe-models/";
 const FACE_MODEL = MODELS + "face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 const HAND_MODEL = MODELS + "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const FACE_DET_MODEL = MODELS + "face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
 const META = JSON.parse($("meshmeta").textContent);
 
 // ------------------------------ settings ------------------------------
-const DEFAULTS = { skull: true, brain: false, muscles: false, eyes: true, outline: true,
-                   hands: true, handLigaments: true, autoFit: true, duoMode: true, quality: "high",
-                   style: "xray", bright: 1, exprScale: 1.0, real: 0.12, feather: 0.2, reveal: "whole", cut: 0.5, showdata: false,
+const DEFAULTS = { skull: true, brain: true, muscles: true, eyes: true, outline: true,
+                   hands: true, handLigaments: true, autoFit: true, peopleMode: "auto", quality: "high",
+                   style: "solid", bright: 1, exprScale: 1.0, real: 0.12, feather: 0.2, reveal: "whole", cut: 0.5, showdata: false,
                    fs: 1, fw: 1, fh: 1, fd: 1, fx: 0, fy: 0, fz: 0, labels: false,
                    eyeColor: "#38a8ff", eyeColorR: "#2ecc71", eyeHetero: false, eyeSize: 0.43,
                    outRes: "1280x720", mirrorOut: false, includeHud: true, camId: "" };
 let S = Object.assign({}, DEFAULTS);
-try { Object.assign(S, JSON.parse(localStorage.getItem("xr_settings") || "{}")); } catch (e) {}
-function save() { try { localStorage.setItem("xr_settings", JSON.stringify(S)); } catch (e) {} }
+try { Object.assign(S, JSON.parse(localStorage.getItem("xr_settings_v2") || "{}")); } catch (e) {}
+function save() { try { localStorage.setItem("xr_settings_v2", JSON.stringify(S)); } catch (e) {} }
 const LAYERS = ["skull", "brain", "muscles", "eyes", "outline", "hands", "handLigaments"];
 const SLIDERS = ["bright", "exprScale", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz", "eyeSize"];
 
@@ -517,7 +525,7 @@ function syncUI() {
   $("eyeSizev").textContent = Math.round(((S.eyeSize || 0.43) / 0.43) * 100) + "%";
   $("exprScalev").textContent = Math.round((S.exprScale || 1.0) * 100) + "%";
   $("autoFit").checked = S.autoFit !== false;
-  $("duoMode").checked = S.duoMode !== false;
+  $("peopleMode").value = S.peopleMode || "auto";
   $("quality").value = S.quality || "high";
   const ec = String(S.eyeColor || "#38a8ff").toLowerCase();
   $("eyesDot").style.background = ec;
@@ -536,7 +544,11 @@ function syncUI() {
   const qStyle = $("qStyleBtn");
   if (qStyle) { qStyle.textContent = S.style === "solid" ? "Solid" : "X-ray"; qStyle.classList.toggle("on", S.style === "solid"); }
   const qDuo = $("qDuoBtn");
-  if (qDuo) { qDuo.textContent = S.duoMode !== false ? "2P" : "1P"; qDuo.classList.toggle("on", S.duoMode !== false); }
+  const pm = S.peopleMode || "auto";
+  if (qDuo) {
+    qDuo.textContent = pm === "auto" ? (activeMaxFaces > 1 ? "Auto · 2P" : "Auto") : (pm === "2" ? "2P" : "1P");
+    qDuo.classList.toggle("on", pm === "2" || (pm === "auto" && activeMaxFaces > 1));
+  }
 
   // Live collapsible menu summary badges
   const onCount = LAYERS.filter(k => S[k]).length;
@@ -546,24 +558,36 @@ function syncUI() {
   const revLabel = { whole: "Whole", left: "Left", right: "Right", top: "Top", bottom: "Lower", lens: "Lens" }[S.reveal] || "Whole";
   $("sum_mr").textContent = revLabel + " · " + Math.round(S.real * 100) + "%";
   const fitCustom = Math.abs(S.fs - 1) > 0.005 || Math.abs(S.fw - 1) > 0.005 || Math.abs(S.fh - 1) > 0.005 || Math.abs(S.fd - 1) > 0.005 || Math.abs(S.fx) > 0.05 || Math.abs(S.fy) > 0.05 || Math.abs(S.fz) > 0.05;
-  $("sum_fit").textContent = (S.autoFit === false ? "Manual" : "Auto") + (S.duoMode !== false ? " · 2P" : " · 1P") + (fitCustom ? " · " + Math.round(S.fs * 100) + "%" : "");
+  const pTag = pm === "auto" ? (activeMaxFaces > 1 ? "Auto(2P)" : "Auto") : (pm === "2" ? "2P" : "1P");
+  $("sum_fit").textContent = (S.autoFit === false ? "Manual" : "Auto") + " · " + pTag + (fitCustom ? " · " + Math.round(S.fs * 100) + "%" : "");
   $("sum_data").textContent = S.showdata ? "On" : "Off";
 }
 function resetHeadSnaps() {
   for (const hr of headRigs) { hr.needSnap = true; hr.autoAsp = 1; }
 }
-async function applyDuoOption() {
-  const duo = S.duoMode !== false;
-  if (!duo && headRigs[1]) {
+let activeMaxFaces = 1, activeMaxHands = 2, settingTrackerCap = false;
+async function setTrackerCapacity(nFaces) {
+  const targetFaces = nFaces > 1 ? MAX_HEADS : 1;
+  const targetHands = nFaces > 1 ? MAX_HANDS : 2;
+  if (targetFaces === activeMaxFaces && targetHands === activeMaxHands) return;
+  if (settingTrackerCap) return;
+  settingTrackerCap = true;
+  activeMaxFaces = targetFaces;
+  activeMaxHands = targetHands;
+  if (targetFaces === 1 && headRigs[1]) {
     headRigs[1].found = false;
     if (headRigs[1].group) headRigs[1].group.visible = false;
   }
-  try {
-    if (faceTracker && faceTracker.setOptions) await faceTracker.setOptions({ numFaces: duo ? MAX_HEADS : 1 });
-  } catch (e) {}
-  try {
-    if (handTracker && handTracker.setOptions) await handTracker.setOptions({ numHands: duo ? MAX_HANDS : 2 });
-  } catch (e) {}
+  try { if (faceTracker && faceTracker.setOptions) await faceTracker.setOptions({ numFaces: targetFaces }); } catch (e) {}
+  try { if (handTracker && handTracker.setOptions) await handTracker.setOptions({ numHands: targetHands }); } catch (e) {}
+  settingTrackerCap = false;
+  syncUI();
+}
+function applyPeopleMode() {
+  const pm = S.peopleMode || "auto";
+  if (pm === "2") setTrackerCapacity(2);
+  else if (pm === "1") setTrackerCapacity(1);
+  else setTrackerCapacity(1); // Auto starts at blazing-fast 1P and upgrades seamlessly when 2nd person appears
 }
 for (const k of LAYERS) $("L_" + k).onchange = e => { S[k] = e.target.checked; save(); syncUI(); };
 for (const b of $("style").children) b.onclick = () => { S.style = b.dataset.style; save(); syncUI(); applyStyle(); };
@@ -573,7 +597,7 @@ $("eyeColorR").oninput = e => { S.eyeColorR = e.target.value; save(); syncUI(); 
 $("eyeHetero").onchange = e => { S.eyeHetero = e.target.checked; save(); syncUI(); };
 for (const b of $("eyeSwatches").children) b.onclick = () => { S.eyeColor = b.dataset.eye; save(); syncUI(); };
 $("autoFit").onchange = e => { S.autoFit = e.target.checked; if (S.autoFit) resetHeadSnaps(); save(); syncUI(); };
-$("duoMode").onchange = e => { S.duoMode = e.target.checked; save(); syncUI(); applyDuoOption(); };
+$("peopleMode").onchange = e => { S.peopleMode = e.target.value; save(); syncUI(); applyPeopleMode(); };
 $("quality").onchange = e => { S.quality = e.target.value; save(); syncUI(); resize(); applyStyle(); };
 $("labels").onchange = e => { S.labels = e.target.checked; save(); syncUI(); };
 $("reveal").onchange = e => { S.reveal = e.target.value; S.cut = 0.5; save(); syncUI(); };
@@ -594,7 +618,11 @@ for (const b of document.querySelectorAll("[data-qtog]")) b.onclick = () => {
   const k = b.dataset.qtog; S[k] = !S[k]; save(); syncUI();
 };
 $("qStyleBtn").onclick = () => { S.style = S.style === "solid" ? "xray" : "solid"; save(); syncUI(); applyStyle(); };
-$("qDuoBtn").onclick = () => { S.duoMode = S.duoMode === false; save(); syncUI(); applyDuoOption(); };
+$("qDuoBtn").onclick = () => {
+  const cur = S.peopleMode || "auto";
+  S.peopleMode = cur === "auto" ? "1" : cur === "1" ? "2" : "auto";
+  save(); syncUI(); applyPeopleMode();
+};
 $("snapFitBtn").onclick = $("qSnapBtn").onclick = () => {
   S.autoFit = true; resetHeadSnaps(); save(); syncUI();
 };
@@ -1236,17 +1264,24 @@ void main() {
   float steerY = uTongue.z;
   float bend = u * u;
 
-  // Intrinsic transverse/vertical tongue muscle contraction: elongates forward cleanly over lower incisors & narrows slightly
-  float liftOverTeeth = sin(clamp(u * 1.15, 0.0, 1.0) * 3.14159) * 0.52 * outAmt;
-  float droop = -0.72 * outAmt * pow(u, 2.15) * (1.0 - max(0.0, steerY) * 0.85);
-  p.x *= (1.0 - 0.16 * outAmt * u);
-  p.z += outAmt * (0.45 * u + 3.55 * pow(u, 1.25));
-  p.y += liftOverTeeth + droop + steerY * 1.15 * outAmt * bend;
-  p.x += steerX * 1.65 * outAmt * bend;
+  // Intrinsic transverse/vertical tongue muscle contraction:
+  // 1) Protrude forward first so we know exact Z relative to lower incisors (z<=5.10, y<=-4.22) and lower lip (z<=5.55, y<=-4.38)
+  // 2) Swiftly arch UP and OVER the dental/lip shelf so the tongue glides cleanly across the top of the lower teeth & lip
+  // 3) ONLY droop/steer downward AFTER clearing the lower lip (z > 5.65 cm) so it NEVER pierces the teeth or chin!
+  p.x *= (1.0 - 0.14 * outAmt * u);
+  p.z += outAmt * (0.65 * u + 4.05 * pow(u, 1.12));
+  float archGate = smoothstep(0.03, 0.36, outAmt);
+  float overRidge = smoothstep(3.30, 4.35, p.z) * (1.0 - smoothstep(5.70, 6.85, p.z));
+  float liftOverLip = archGate * (0.38 * sin(u * 3.14159) + 0.72 * smoothstep(0.18, 0.78, u)) + overRidge * 0.48 * archGate;
+  float pastLip = smoothstep(5.65, 6.85, p.z);
+  float droopOutside = -1.35 * pastLip * smoothstep(0.35, 1.0, outAmt) * (1.0 - max(0.0, steerY) * 0.85);
+  float steerYEff = steerY >= 0.0 ? steerY : steerY * pastLip;
+  p.y += liftOverLip + droopOutside + steerYEff * 0.95 * outAmt * bend;
+  p.x += steerX * 1.55 * outAmt * bend;
 
   // Approximate rotated normal for smooth directional highlights along bent tongue
-  n.x -= steerX * 0.42 * outAmt * u;
-  n.y -= (steerY * 0.35 - 0.22) * outAmt * u;
+  n.x -= steerX * 0.40 * outAmt * u;
+  n.y -= (steerY * 0.30 - 0.25) * outAmt * u;
   n = normalize(n);
 
   vMeta = aTongueMeta;
@@ -1338,20 +1373,20 @@ function makeTongueMat() {
 }
 
 function makeTongueGeo() {
-  // Anatomical 3D muscular tongue in head-local cm, tucked cleanly inside lower dental arch at rest (z: -0.6..+3.65, y: -5.6..-4.3)
+  // Anatomical 3D muscular tongue in head-local cm, tucked cleanly behind inner lower dental arch at rest (z: -0.5..+3.20, y: -5.10..-4.20)
   const segU = 18, segV = 18;
   const pos = [], meta = [], idx = [];
   for (let i = 0; i <= segU; i++) {
     const u = i / segU;
-    // Centerline curves from deep hyoid/genioglossus root up into dorsum, then gently down to rounded tip behind lower incisors
-    const cz = -0.6 + u * 4.25;
-    const cy = -5.55 + 1.05 * Math.sin(u * Math.PI * 0.84) - 0.18 * u * u;
-    // Width profile: broad muscular body (1.68 cm half-width), tapering smoothly to rounded tip
-    const tipRound = Math.sqrt(Math.max(0.001, 1.0 - Math.pow(Math.max(0, (u - 0.58) / 0.42), 2.1)));
-    const rootTaper = 0.72 + 0.28 * sstep(0.0, 0.28, u);
-    const halfW = 1.66 * rootTaper * tipRound;
-    const thickTop = (0.64 * (0.78 + 0.22 * Math.sin(u * Math.PI)) * Math.pow(tipRound, 0.75)) * (1.0 - 0.35 * u * u);
-    const thickBot = (0.58 * (1.0 - 0.55 * u) * Math.pow(tipRound, 0.80));
+    // Centerline curves from deep hyoid/genioglossus root up into dorsum, then smoothly behind lower incisors
+    const cz = -0.5 + u * 3.70;
+    const cy = -5.10 + 0.92 * Math.sin(u * Math.PI * 0.85) - 0.10 * u * u;
+    // Natural rounded human U-shaped tongue tip (never pointy!)
+    const tipRound = Math.sqrt(Math.max(0.004, 1.0 - Math.pow(Math.max(0, (u - 0.54) / 0.46), 2.0)));
+    const rootTaper = 0.74 + 0.26 * sstep(0.0, 0.26, u);
+    const halfW = 1.52 * rootTaper * tipRound;
+    const thickTop = (0.48 * (0.80 + 0.20 * Math.sin(u * Math.PI)) * Math.pow(tipRound, 0.65)) * (1.0 - 0.28 * u * u);
+    const thickBot = (0.38 * (1.0 - 0.52 * u) * Math.pow(tipRound, 0.70));
     for (let j = 0; j <= segV; j++) {
       const a = (j / segV) * Math.PI * 2;
       const ca = Math.cos(a), sa = Math.sin(a); // ca = lateral (-1..1), sa = vertical (-1 ventral..+1 dorsal)
@@ -1359,8 +1394,8 @@ function makeTongueGeo() {
       // Anatomical median lingual sulcus (gentle groove down the dorsal midline)
       const sulcus = dorsal * Math.exp(-(ca * ca) * 11.0) * sstep(0.08, 0.30, u) * (1.0 - sstep(0.84, 1.0, u));
       const x = ca * halfW;
-      const y = cy + (sa >= 0 ? sa * thickTop : sa * thickBot) - sulcus * 0.14;
-      const z = cz + (1.0 - ca * ca) * 0.16 * sstep(0.65, 1.0, u);
+      const y = cy + (sa >= 0 ? sa * thickTop : sa * thickBot) - sulcus * 0.11;
+      const z = cz + (1.0 - ca * ca) * 0.14 * sstep(0.65, 1.0, u);
       pos.push(x, y, z);
       meta.push(u, ca, dorsal, sulcus);
     }
@@ -2285,7 +2320,9 @@ function detectTongue(lms, b) {
   if (gapRatio < 0.085 && bsJaw < 0.11 && bsTongue < 0.08) {
     return { out: 0, x: 0, y: 0 };
   }
-  const tw = trackCanvas.width, th = trackCanvas.height;
+  const srcEl = (video.readyState >= 2 && video.videoWidth > 0) ? video : trackCanvas;
+  const tw = srcEl === video ? video.videoWidth : trackCanvas.width;
+  const th = srcEl === video ? video.videoHeight : trackCanvas.height;
   const xMin = Math.min(lms[78].x, lms[308].x) * tw;
   const xMax = Math.max(lms[78].x, lms[308].x) * tw;
   const yTop = lms[13].y * th;
@@ -2300,7 +2337,7 @@ function detectTongue(lms, b) {
   const sh = Math.min(th - sy, boxH);
   if (sw < 4 || sh < 4) return { out: bsTongue, x: 0, y: 0 };
 
-  mouthCtx.drawImage(trackCanvas, sx, sy, sw, sh, 0, 0, 32, 24);
+  mouthCtx.drawImage(srcEl, sx, sy, sw, sh, 0, 0, 32, 24);
   const data = mouthCtx.getImageData(0, 0, 32, 24).data;
 
   // Estimate cheek/perioral skin redness baseline from top-left & top-right corners of crop
@@ -2597,8 +2634,9 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
   );
   hr.jawPivot.rotation.set(hr.jawAng, jLat * 0.045, 0);
 
-  // Smooth live tongue protrusion & directional steering (independent per person!)
-  const tOutTarget = tongueData ? clamp01(tongueData.out * (0.65 + 0.35 * sc)) : 0;
+  // Smooth live tongue protrusion & directional steering (gated by jaw openness so it never pokes through clenched teeth)
+  const jawClear = sstep(0.03, 0.12, hr.jawAng);
+  const tOutTarget = tongueData ? clamp01(tongueData.out * (0.65 + 0.35 * sc)) * jawClear : 0;
   const tXTarget = tongueData ? tongueData.x : 0;
   const tYTarget = tongueData ? tongueData.y : 0;
   const tAlpha = snapNow ? 1.0 : (tOutTarget > hr.tongueOut ? 0.55 : 0.38);
@@ -3266,9 +3304,10 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
     if (trackedHeads.length) {
       trackedHeads.forEach((hr, idx) => {
         const tag = trackedHeads.length > 1 ? "P" + (idx + 1) + " " : "";
-        const eu = new THREE.Euler().setFromQuaternion(hr.quat, "YXZ"), deg = r => (r * 57.2958).toFixed(0) + "°";
+        tmpEuler.setFromQuaternion(hr.quat, "YXZ");
+        const deg = r => (r * 57.2958).toFixed(0) + "°";
         const ex = hr.expr;
-        rows.push([tag + "face", "tracked · " + (-hr.pos.z).toFixed(0) + " cm · " + deg(eu.y) + "/" + deg(eu.x) + "/" + deg(eu.z)],
+        rows.push([tag + "face", "tracked · " + (-hr.pos.z).toFixed(0) + " cm · " + deg(tmpEuler.y) + "/" + deg(tmpEuler.x) + "/" + deg(tmpEuler.z)],
                   [tag + "jaw / smile", ex.jawOpen.toFixed(2) + " / " + ((ex.smileL + ex.smileR) * 0.5).toFixed(2) + " (teeth " + ex.teethShow.toFixed(2) + ")"],
                   [tag + "eyes / brows", ((ex.eyeWideL + ex.eyeWideR) * 0.5).toFixed(2) + " / " + Math.max(ex.browInnerUp, ex.browOutUpL, ex.browOutUpR).toFixed(2)],
                   [tag + "tongue", hr.tongueOut > 0.08 ? ("out " + hr.tongueOut.toFixed(2) + (Math.abs(hr.tongueX) > 0.18 ? (hr.tongueX > 0 ? " · L" : " · R") : "")) : "rest"],
@@ -3277,7 +3316,10 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
     } else rows.push(["face", "not found"]);
     rows.push(["hands", hands.length ? hands.map((h, i) => sides[i] ? "right" : "left").join(" + ") : "none"]);
     if (hands[0]) rows.push(["index fingertip", (1 - hands[0][8].x).toFixed(2) + ", " + hands[0][8].y.toFixed(2)]);
-    rows.push(["mode", (S.duoMode !== false ? "Duo (2P)" : "Solo (1P)") + " · " + fps + " fps · " + avgFrameMs.toFixed(1) + " ms"]);
+    const pm = S.peopleMode || "auto";
+    const pTxt = pm === "auto" ? ("Auto (" + activeMaxFaces + "P)") : (pm + "P");
+    rows.push(["perf", fps + " render fps · " + camFps + " cam fps · " + avgTrackMs.toFixed(1) + " ms (" + faceDelegate + ")"],
+              ["mode", pTxt + " · " + (S.style === "solid" ? "Solid" : "X-ray")]);
     $("data").textContent = rows.map(r => pad(r[0]) + r[1]).join("\n");
   }
 
@@ -3541,8 +3583,8 @@ async function openCameraStream(preferredDeviceId) {
   }
   const constraints = {
     video: preferredDeviceId
-      ? { deviceId: { exact: preferredDeviceId }, width: { ideal: out.w }, height: { ideal: out.h } }
-      : { facingMode: "user", width: { ideal: out.w }, height: { ideal: out.h } },
+      ? { deviceId: { exact: preferredDeviceId }, width: { ideal: out.w }, height: { ideal: out.h }, frameRate: { ideal: 60 } }
+      : { facingMode: "user", width: { ideal: out.w }, height: { ideal: out.h }, frameRate: { ideal: 60 } },
     audio: false
   };
   let stream = await navigator.mediaDevices.getUserMedia(constraints);
@@ -3556,7 +3598,7 @@ async function openCameraStream(preferredDeviceId) {
     if (phys) {
       for (const tr of stream.getTracks()) tr.stop();
       stream = await navigator.mediaDevices.getUserMedia({
-        video: { deviceId: { exact: phys.deviceId }, width: { ideal: out.w }, height: { ideal: out.h } },
+        video: { deviceId: { exact: phys.deviceId }, width: { ideal: out.w }, height: { ideal: out.h }, frameRate: { ideal: 60 } },
         audio: false
       });
       track = stream.getVideoTracks()[0];
@@ -3591,36 +3633,65 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
 }
 
 // ------------------------------ start-up ------------------------------
-let faceTracker = null, handTracker = null;
+let faceTracker = null, handTracker = null, faceDetector = null;
+let faceDelegate = "GPU", handDelegate = "GPU", detDelegate = "GPU", camFps = 0, avgTrackMs = 0;
 async function loadTrackers() {
   const vision = await import(MP + "/vision_bundle.mjs");
   const files = await vision.FilesetResolver.forVisionTasks(MP + "/wasm");
-  const duo = S.duoMode !== false;
+  activeMaxFaces = S.peopleMode === "2" ? MAX_HEADS : 1;
+  activeMaxHands = activeMaxFaces > 1 ? MAX_HANDS : 2;
   const mkFace = d => vision.FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: FACE_MODEL, delegate: d },
-    runningMode: "VIDEO", numFaces: duo ? MAX_HEADS : 1, outputFacialTransformationMatrixes: true, outputFaceBlendshapes: true });
+    runningMode: "VIDEO", numFaces: activeMaxFaces, outputFacialTransformationMatrixes: true, outputFaceBlendshapes: true });
   const mkHand = d => vision.HandLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: HAND_MODEL, delegate: d },
-    runningMode: "VIDEO", numHands: duo ? MAX_HANDS : 2 });
-  try { faceTracker = await mkFace("GPU"); } catch (e) { faceTracker = await mkFace("CPU"); }
-  try { try { handTracker = await mkHand("GPU"); } catch (e) { handTracker = await mkHand("CPU"); } }
-  catch (e) { handTracker = null; }                        // the head view still works without hand tracking
+    runningMode: "VIDEO", numHands: activeMaxHands });
+  try { faceTracker = await mkFace("GPU"); faceDelegate = "GPU"; }
+  catch (e) { faceTracker = await mkFace("CPU"); faceDelegate = "CPU"; }
+  try {
+    try { handTracker = await mkHand("GPU"); handDelegate = "GPU"; }
+    catch (e) { handTracker = await mkHand("CPU"); handDelegate = "CPU"; }
+  } catch (e) { handTracker = null; }                      // the head view still works without hand tracking
+  // Ultra-lightweight 224 KB BlazeFace detector used at ~0.8 Hz in Auto mode to detect when a 2nd person enters the frame
+  try {
+    const mkDet = d => vision.FaceDetector.createFromOptions(files, { baseOptions: { modelAssetPath: FACE_DET_MODEL, delegate: d },
+      runningMode: "VIDEO", minDetectionConfidence: 0.55 });
+    try { faceDetector = await mkDet("GPU"); detDelegate = "GPU"; }
+    catch (e) { faceDetector = await mkDet("CPU"); detDelegate = "CPU"; }
+  } catch (e) { faceDetector = null; }
+  syncUI();
 }
 
 function liveLoop() {
-  let lastTime = -1, said = "", lastHandSeenAt = 0, handTick = 0;
-  let cachedHands = [], cachedSides = [];
+  let lastVideoTime = -1, lastTrackTs = 0, said = "";
+  let camFrames = 0, camFpsAt = performance.now();
+  let lastHandSeenAt = 0, handTick = 0, tongueTick = 0;
+  let lastAutoProbeAt = 0, lastTwoFaceAt = 0;
+  let lastFaceLmsList = [], cachedHands = [], cachedSides = [];
   const say = (t, c) => { if (said !== t) { said = t; setStatus(t, c); } };
-  function step() {
-    if (video.readyState < 2 || video.currentTime === lastTime) return;
-    lastTime = video.currentTime;
-    const now = performance.now();
-    const maxFaces = S.duoMode !== false ? MAX_HEADS : 1;
-    const maxHands = S.duoMode !== false ? MAX_HANDS : 2;
-    let faceLmsList = [], hands = [], sides = [];
-    try {
-      // Draw webcam frame once to lightweight ~426×240 tracking canvas (9× fewer pixels uploaded to MediaPipe, 100% lossless!)
-      trackCtx.drawImage(video, 0, 0, trackCanvas.width, trackCanvas.height);
 
-      const fr = faceTracker.detectForVideo(trackCanvas, now);
+  // Runs MediaPipe strictly once per NEW camera frame (zero-copy GPU <video> input, 1P ROI fast path + Auto 2P detection)
+  function trackVideoFrame(now) {
+    if (video.readyState < 2 || video.currentTime === lastVideoTime || settingTrackerCap) return;
+    lastVideoTime = video.currentTime;
+    camFrames++;
+    if (now - camFpsAt >= 1000) {
+      camFps = Math.round(camFrames * 1000 / (now - camFpsAt));
+      camFrames = 0; camFpsAt = now;
+    }
+    const ts = Math.max(lastTrackTs + 1, Math.round(now));
+    lastTrackTs = ts;
+    const t0 = performance.now();
+    const maxFaces = activeMaxFaces;
+    const maxHands = activeMaxHands;
+    let faceLmsList = [], hands = cachedHands, sides = cachedSides;
+    try {
+      // Zero-copy GPU path: feed <video> straight into GPU MediaPipe; only blit to small trackCanvas if a tracker fell back to CPU
+      if (faceDelegate === "CPU" || (handTracker && handDelegate === "CPU")) {
+        trackCtx.drawImage(video, 0, 0, trackCanvas.width, trackCanvas.height);
+      }
+      const faceSrc = faceDelegate === "GPU" ? video : trackCanvas;
+      const handSrc = handDelegate === "GPU" ? video : trackCanvas;
+
+      const fr = faceTracker.detectForVideo(faceSrc, ts);
       const dets = [];
       const fls = fr.faceLandmarks || [];
       const mats = fr.facialTransformationMatrixes || [];
@@ -3631,6 +3702,7 @@ function liveLoop() {
       const allowedRigs = headRigs.slice(0, maxFaces);
       const matched = matchFacesToRigs(dets, allowedRigs);
       const seenRigs = new Set();
+      tongueTick++;
       for (const m of matched) {
         const { lms, mat, bs } = m.det;
         let jaw = 0, gazeX = 0, gazeY = 0, rawExpr = null, bMap = null;
@@ -3642,7 +3714,12 @@ function liveLoop() {
           gazeY = ((bMap.eyeLookUpLeft || 0) + (bMap.eyeLookUpRight || 0) - (bMap.eyeLookDownLeft || 0) - (bMap.eyeLookDownRight || 0)) * 0.65;
           rawExpr = extractExpressions(bMap, lms);
         }
-        const tongueData = S.muscles ? detectTongue(lms, bMap) : null;
+        // Throttle tiny 32x24 tongue canvas readback to every 2nd cam frame (instant early-out when mouth is closed)
+        let tongueData = null;
+        if (S.muscles) {
+          if ((tongueTick & 1) === 0 || !m.rig._lastTongue) m.rig._lastTongue = detectTongue(lms, bMap);
+          tongueData = m.rig._lastTongue;
+        }
         updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr, tongueData);
         seenRigs.add(m.rig);
         faceLmsList.push(lms);
@@ -3657,14 +3734,36 @@ function liveLoop() {
           }
         }
       }
-      // Staggered HandLandmarker on 426×240 trackCanvas: every 2nd frame while active (smoothly interpolated in between),
-      // and every 6th frame (~5 Hz) while idle — cuts ML frame spikes in half with silky 60fps hand motion!
+      lastFaceLmsList = faceLmsList;
+
+      // Auto 1P <-> 2P: probe at ~0.8 Hz with tiny BlazeFace when solo; seamlessly upgrade to 2P when 2nd person appears,
+      // and drop back to blazing-fast 1P ROI tracking 5s after the 2nd person leaves.
+      if ((S.peopleMode || "auto") === "auto") {
+        if (activeMaxFaces === 1 && faceDetector && (now - lastAutoProbeAt) > 1200) {
+          lastAutoProbeAt = now;
+          try {
+            if (detDelegate === "CPU" && faceDelegate !== "CPU" && !(handTracker && handDelegate === "CPU")) {
+              trackCtx.drawImage(video, 0, 0, trackCanvas.width, trackCanvas.height);
+            }
+            const fd = faceDetector.detectForVideo(detDelegate === "GPU" ? video : trackCanvas, ts);
+            if ((fd.detections || []).length >= 2) {
+              lastTwoFaceAt = now;
+              setTrackerCapacity(2);
+            }
+          } catch (e) {}
+        } else if (activeMaxFaces >= 2) {
+          if (faceLmsList.length >= 2) lastTwoFaceAt = now;
+          else if (lastTwoFaceAt && (now - lastTwoFaceAt) > 5000) setTrackerCapacity(1);
+        }
+      }
+
+      // Staggered HandLandmarker: every 2nd camera frame while hands active, every 6th (~5 Hz) while idle
       if (handTracker && (S.hands || S.reveal === "lens" || S.showdata)) {
         handTick++;
         const handActive = (now - lastHandSeenAt) < 1200;
         const runHand = handActive ? (handTick % 2 === 0) : (handTick % 6 === 0);
         if (runHand) {
-          const hr = handTracker.detectForVideo(trackCanvas, now);
+          const hr = handTracker.detectForVideo(handSrc, ts);
           cachedHands = (hr.landmarks || []).slice(0, maxHands);
           const hd = hr.handedness || hr.handednesses || [];
           cachedSides = cachedHands.map((h, i) => !!(hd[i] && hd[i][0] && hd[i][0].categoryName === "Left"));
@@ -3673,32 +3772,33 @@ function liveLoop() {
         hands = cachedHands;
         sides = cachedSides;
       } else {
-        cachedHands = []; cachedSides = [];
+        cachedHands = []; cachedSides = []; hands = []; sides = [];
       }
     } catch (e) { say("The tracker hit an error: " + e.message, "bad"); return; }
+
+    const trkMs = performance.now() - t0;
+    avgTrackMs = avgTrackMs ? (avgTrackMs * 0.85 + trkMs * 0.15) : trkMs;
+
     const headCount = headRigs.filter(hr => hr.found).length;
     const handMsg = hands.length ? (" " + hands.length + (hands.length === 1 ? " hand on." : " hands on.")) : "";
     say(headCount >= 2 ? "Tracking 2 heads." + handMsg
       : headCount === 1 ? "Tracking your head." + handMsg
       : hands.length ? "Hand found. Face the camera to see inside your head."
       : "No face found. Face the camera, with light on your face.", headCount || hands.length ? "ok" : "bad");
-    renderFrame(now, faceLmsList, hands, sides, now);
+  }
+
+  function step() {
+    const now = performance.now();
+    trackVideoFrame(now);
+    renderFrame(now, lastFaceLmsList, cachedHands, cachedSides, now);
   }
   liveStepFn = step;
-  // Sync 1:1 with actual incoming camera frames via requestVideoFrameCallback (eliminates wasted 60-144Hz polling!)
-  if (typeof video.requestVideoFrameCallback === "function") {
-    function vfcTick() {
-      if (!document.hidden) step();
-      video.requestVideoFrameCallback(vfcTick);
-    }
-    video.requestVideoFrameCallback(vfcTick);
-  } else {
-    function rafTick() {
-      requestAnimationFrame(rafTick);
-      if (!document.hidden) step();
-    }
-    rafTick();
+  // Uncapped native display refresh (60-144 FPS) WebGL render loop, decoupled from 30 fps webcam arrival!
+  function rafTick() {
+    requestAnimationFrame(rafTick);
+    if (!document.hidden) step();
   }
+  rafTick();
 }
 
 // Built-in test scene (open the page with #demo): 2 animated heads (or 1 in solo mode) and hands, no camera.
@@ -3743,7 +3843,8 @@ function demoLoop() {
   }
   function step() {
     const now = performance.now(), t = still ? 1.2 : now / 1000;
-    const duo = S.duoMode !== false && params.get("people") !== "1";
+    const pm = S.peopleMode || "auto";
+    const duo = pm === "2" || (pm !== "1" && params.get("people") !== "1");
     const faceLmsList = [];
     if (duo) {
       faceLmsList.push(mkDemoPerson(headRigs[0], t, -13.5, 1.5, -52, 0));

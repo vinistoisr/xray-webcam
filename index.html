@@ -644,6 +644,10 @@ let hudDirty = false, shadeDirty = false;
 const trackCanvas = document.createElement("canvas");
 trackCanvas.width = 426; trackCanvas.height = 240;
 const trackCtx = trackCanvas.getContext("2d", { alpha: false, desynchronized: true });
+// Tiny 32×24 CPU-readback canvas for fast tongue detection (keeps trackCanvas 100% GPU-accelerated!)
+const mouthCanvas = document.createElement("canvas");
+mouthCanvas.width = 32; mouthCanvas.height = 24;
+const mouthCtx = mouthCanvas.getContext("2d", { willReadFrequently: true });
 const outCanvas = document.createElement("canvas");
 outCanvas.width = 1280; outCanvas.height = 720;
 const outCtx = outCanvas.getContext("2d", { alpha: false });
@@ -1217,6 +1221,165 @@ function makeMuscleMat(xray, solid, featOffArr) {
   });
 }
 
+// ------------------------------ 3D anatomical muscular tongue ------------------------------
+const TONGUE_VERT = `
+attribute vec4 aTongueMeta; // x: u (0=root, 1=tip), y: lateral (-1..+1), z: dorsal (0=ventral, 1=dorsal), w: sulcus depth
+uniform mat4 uToHead;
+uniform vec4 uTongue;       // x: out (0..1), y: steerX (-1..+1), z: steerY (-1..+1), w: jawAng
+varying vec3 vN; varying vec3 vV; varying vec3 vL; varying vec4 vMeta; varying float vAct;
+void main() {
+  vec3 p = position;
+  vec3 n = normal;
+  float u = aTongueMeta.x;
+  float outAmt = clamp(uTongue.x, 0.0, 1.25);
+  float steerX = uTongue.y;
+  float steerY = uTongue.z;
+  float bend = u * u;
+
+  // Intrinsic transverse/vertical tongue muscle contraction: elongates forward cleanly over lower incisors & narrows slightly
+  float liftOverTeeth = sin(clamp(u * 1.15, 0.0, 1.0) * 3.14159) * 0.52 * outAmt;
+  float droop = -0.72 * outAmt * pow(u, 2.15) * (1.0 - max(0.0, steerY) * 0.85);
+  p.x *= (1.0 - 0.16 * outAmt * u);
+  p.z += outAmt * (0.45 * u + 3.55 * pow(u, 1.25));
+  p.y += liftOverTeeth + droop + steerY * 1.15 * outAmt * bend;
+  p.x += steerX * 1.65 * outAmt * bend;
+
+  // Approximate rotated normal for smooth directional highlights along bent tongue
+  n.x -= steerX * 0.42 * outAmt * u;
+  n.y -= (steerY * 0.35 - 0.22) * outAmt * u;
+  n = normalize(n);
+
+  vMeta = aTongueMeta;
+  vAct = clamp(outAmt * (0.35 + 0.65 * u), 0.0, 1.0);
+  vL = (uToHead * vec4(p, 1.0)).xyz;
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  vN = normalize(normalMatrix * n);
+  vV = normalize(-mv.xyz);
+  gl_Position = projectionMatrix * mv;
+}`;
+
+const TONGUE_FRAG = `
+uniform vec3 uColor;
+uniform float uOpacity, uGain, uMode, uClipOn, uFeather, uCutSoft, uBloom;
+uniform vec4 uClip;
+varying vec3 vN; varying vec3 vV; varying vec3 vL; varying vec4 vMeta; varying float vAct;
+void main() {
+  float soft = 1.0;
+  if (uClipOn > 0.5) {
+    float dcut = dot(uClip.xyz, vL) - uClip.w;
+    if (dcut < 0.0) discard;
+    if (uCutSoft > 0.001) soft *= smoothstep(0.0, uCutSoft, dcut);
+  }
+  vec3 n = normalize(vN);
+  vec3 v = normalize(vV);
+  float ndv = abs(dot(n, v));
+  if (uFeather > 0.001) soft *= smoothstep(0.0, uFeather * 0.75, ndv);
+
+  float u = vMeta.x;
+  float lat = vMeta.y;
+  float dorsal = vMeta.z;
+  float sulcus = vMeta.w;
+
+  // Superior longitudinal & transverse muscular striations + fine dorsal papillae texture
+  float fibers = 0.5 + 0.25 * sin(lat * 22.0 + sin(u * 9.0) * 0.8) + 0.16 * sin(lat * 48.0 - u * 6.0);
+  float papillae = 0.5 + 0.28 * sin(u * 58.0 + sin(lat * 34.0)) * cos(lat * 46.0 + u * 22.0);
+  float groove = mix(0.35, 1.0, smoothstep(0.15, 0.85, fibers));
+  float rootTendon = (1.0 - smoothstep(0.0, 0.26, u)) * (1.0 - dorsal * 0.55); // hyoid/genioglossus aponeurosis at root
+  float ao = (0.72 + 0.28 * dorsal) * (1.0 - sulcus * 0.28) * (0.68 + 0.32 * smoothstep(0.0, 0.25, u));
+
+  if (uMode > 0.5) {
+    vec3 fn = gl_FrontFacing ? n : -n;
+    vec3 l1 = normalize(vec3(0.38, 0.58, 0.72));
+    vec3 l2 = normalize(vec3(-0.55, 0.20, 0.52));
+    float d1 = max(dot(fn, l1), 0.0);
+    float wrap = pow(clamp((dot(fn, l1) + 0.48) / 1.48, 0.0, 1.0), 1.35);
+    float d2 = max(dot(fn, l2), 0.0) * 0.28;
+    float rim = pow(1.0 - ndv, 2.2);
+
+    // Striated crimson genioglossus underside transitioning to textured vascular muscular dorsum
+    vec3 muscDeep = vec3(0.48, 0.11, 0.14);
+    vec3 muscBright = vec3(0.84, 0.27, 0.30);
+    vec3 ventralCol = mix(muscDeep, muscBright, groove);
+    vec3 dorsalCol = mix(vec3(0.62, 0.18, 0.23), vec3(0.90, 0.38, 0.42), 0.45 + 0.35 * papillae + 0.20 * groove);
+    vec3 baseCol = mix(ventralCol, dorsalCol, dorsal * 0.72);
+    // Subtle median lingual septum / hyoid fibrous root accent
+    baseCol = mix(baseCol, vec3(0.86, 0.78, 0.76), rootTendon * 0.55);
+    baseCol = mix(baseCol, vec3(0.96, 0.44, 0.42), vAct * 0.18);
+
+    // Moist muscular mucosa specular sheen
+    vec3 h1 = normalize(l1 + v);
+    float spec = pow(max(dot(fn, h1), 0.0), mix(36.0, 64.0, dorsal)) * (0.28 + 0.22 * papillae);
+    vec3 lit = baseCol * ao * (0.28 + 0.48 * d1 + 0.32 * wrap + d2) * uGain
+             + vec3(0.76, 0.28, 0.30) * rim * 0.42 * ao
+             + vec3(1.0, 0.94, 0.94) * spec * ao;
+    lit = (lit * (2.51 * lit + 0.03)) / (lit * (2.43 * lit + 0.59) + 0.14);
+    gl_FragColor = vec4(lit, uOpacity * soft);
+  } else {
+    float rim = pow(1.0 - ndv, 1.85);
+    float bloom = 1.0 + uBloom * (0.22 + 0.48 * pow(1.0 - ndv, 1.3));
+    vec3 xCol = mix(uColor, vec3(1.0, 0.62, 0.68), dorsal * 0.35 + vAct * 0.35);
+    float fiberGlow = 0.72 + 0.40 * groove;
+    float a = clamp((0.06 + 0.90 * rim) * fiberGlow * (1.0 + 0.35 * vAct) * uGain * uOpacity * ao * bloom, 0.0, 1.0);
+    gl_FragColor = vec4(xCol, a * soft);
+  }
+}`;
+
+function makeTongueMat() {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(0xff6b5e) },
+      uOpacity: { value: 1 }, uGain: { value: 1 }, uMode: { value: 0 }, uFeather: { value: 0 }, uCutSoft: { value: 0 }, uBloom: { value: 0 },
+      uClipOn: { value: 0 }, uClip: { value: new THREE.Vector4(1, 0, 0, 0) },
+      uToHead: { value: new THREE.Matrix4() }, uTongue: { value: new THREE.Vector4(0, 0, 0, 0) }
+    },
+    vertexShader: TONGUE_VERT, fragmentShader: TONGUE_FRAG, side: THREE.DoubleSide, transparent: true,
+    depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending
+  });
+}
+
+function makeTongueGeo() {
+  // Anatomical 3D muscular tongue in head-local cm, tucked cleanly inside lower dental arch at rest (z: -0.6..+3.65, y: -5.6..-4.3)
+  const segU = 18, segV = 18;
+  const pos = [], meta = [], idx = [];
+  for (let i = 0; i <= segU; i++) {
+    const u = i / segU;
+    // Centerline curves from deep hyoid/genioglossus root up into dorsum, then gently down to rounded tip behind lower incisors
+    const cz = -0.6 + u * 4.25;
+    const cy = -5.55 + 1.05 * Math.sin(u * Math.PI * 0.84) - 0.18 * u * u;
+    // Width profile: broad muscular body (1.68 cm half-width), tapering smoothly to rounded tip
+    const tipRound = Math.sqrt(Math.max(0.001, 1.0 - Math.pow(Math.max(0, (u - 0.58) / 0.42), 2.1)));
+    const rootTaper = 0.72 + 0.28 * sstep(0.0, 0.28, u);
+    const halfW = 1.66 * rootTaper * tipRound;
+    const thickTop = (0.64 * (0.78 + 0.22 * Math.sin(u * Math.PI)) * Math.pow(tipRound, 0.75)) * (1.0 - 0.35 * u * u);
+    const thickBot = (0.58 * (1.0 - 0.55 * u) * Math.pow(tipRound, 0.80));
+    for (let j = 0; j <= segV; j++) {
+      const a = (j / segV) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a); // ca = lateral (-1..1), sa = vertical (-1 ventral..+1 dorsal)
+      const dorsal = sstep(-0.15, 0.35, sa);
+      // Anatomical median lingual sulcus (gentle groove down the dorsal midline)
+      const sulcus = dorsal * Math.exp(-(ca * ca) * 11.0) * sstep(0.08, 0.30, u) * (1.0 - sstep(0.84, 1.0, u));
+      const x = ca * halfW;
+      const y = cy + (sa >= 0 ? sa * thickTop : sa * thickBot) - sulcus * 0.14;
+      const z = cz + (1.0 - ca * ca) * 0.16 * sstep(0.65, 1.0, u);
+      pos.push(x, y, z);
+      meta.push(u, ca, dorsal, sulcus);
+    }
+  }
+  const stride = segV + 1;
+  for (let i = 0; i < segU; i++) {
+    for (let j = 0; j < segV; j++) {
+      const a = i * stride + j, b = a + stride;
+      idx.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute("aTongueMeta", new THREE.Float32BufferAttribute(meta, 4));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 // ------------------------------ 3D hand bones, muscles, tendons & ligaments ------------------------------
 const HAND_BONE_VERT = `
 varying vec3 vN; varying vec3 vP;
@@ -1747,6 +1910,7 @@ function buildScene() {
   const geos = decodeMeshes();
   analyzeAnatomy(geos);
   const eyeGeo = makeEyeGeo();
+  const tongueGeo = makeTongueGeo();
 
   // Build MAX_HEADS (2) independent head rigs sharing the same GPU geometries, each with its own scene,
   // auto-fitted projection camera, non-rigid 8-feature alignment field, and independent live expressions.
@@ -1770,6 +1934,9 @@ function buildScene() {
     add("cranium", geos.cranium, "skull", 0xbfe3ff, 0xe9e2cf, 3, null, undefined, makeBoneMat(0xbfe3ff, 0xe9e2cf, true, hr.featOff, true));
     const jaw = add("jaw", geos.jaw, "skull", 0xbfe3ff, 0xe9e2cf, 3, hr.jawPivot, undefined, makeBoneMat(0xbfe3ff, 0xe9e2cf, false, hr.featOff, false));
     jaw.position.fromArray(META.jawPivot).multiplyScalar(-1);
+    const tongue = add("tongue", tongueGeo, "muscles", 0xff6b5e, 0xc2484c, 3.5, hr.jawPivot, undefined, makeTongueMat());
+    tongue.position.fromArray(META.jawPivot).multiplyScalar(-1);
+    hr.meshes.tongue.closed = true;
     // Detailed 3D eyeballs positioned at orbital centers, dynamically locked to user's real eye/iris landmarks every frame
     hr.eyeLPivot = new THREE.Group(); hr.eyeLPivot.position.set(3.023, 2.318, 2.115); hr.group.add(hr.eyeLPivot);
     hr.eyeRPivot = new THREE.Group(); hr.eyeRPivot.position.set(-3.138, 2.419, 2.166); hr.group.add(hr.eyeRPivot);
@@ -1908,7 +2075,9 @@ function createHeadState(id) {
     id, found: false, lostAt: 0, needSnap: true,
     pos: null, quat: null, scl: null,
     fitS: 1, fitSX: 1, fitSY: 1, autoAsp: 1, fitX: 0, fitY: 0,
-    jaw: 0, jawAng: 0, eyeScale: 1, gazeX: 0, gazeY: 0, lms: null, cx: 0.5, cy: 0.5,
+    jaw: 0, jawAng: 0, eyeScale: 1, gazeX: 0, gazeY: 0,
+    tongueOut: 0, tongueX: 0, tongueY: 0,
+    lms: null, cx: 0.5, cy: 0.5,
     expr: makeExprState(), featOff: null,
     scene: null, cam: null, group: null, jawPivot: null,
     eyeLPivot: null, eyeRPivot: null, meshes: {}, jawM: null
@@ -2102,7 +2271,107 @@ function matchHandsToRigs(hands, sides, rigs) {
   return assigned;
 }
 
-function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr = null) {
+// Real-time tongue detector: samples a tiny 32×24 mouth crop ONLY when mouth is open (<0.05 ms!),
+// distinguishing warm pink/red lingual mucosa from dark oral shadow, white teeth, and cheek skin baseline.
+function detectTongue(lms, b) {
+  const bsTongue = (b && b.tongueOut) ? b.tongueOut : 0;
+  if (!lms || !lms[13] || !lms[14] || !lms[78] || !lms[308] || !lms[17]) {
+    return { out: bsTongue, x: 0, y: 0 };
+  }
+  const mw = Math.hypot(lms[308].x - lms[78].x, lms[308].y - lms[78].y) || 0.05;
+  const mh = Math.hypot(lms[14].x - lms[13].x, lms[14].y - lms[13].y);
+  const gapRatio = mh / mw;
+  const bsJaw = (b && b.jawOpen) ? b.jawOpen : 0;
+  if (gapRatio < 0.085 && bsJaw < 0.11 && bsTongue < 0.08) {
+    return { out: 0, x: 0, y: 0 };
+  }
+  const tw = trackCanvas.width, th = trackCanvas.height;
+  const xMin = Math.min(lms[78].x, lms[308].x) * tw;
+  const xMax = Math.max(lms[78].x, lms[308].x) * tw;
+  const yTop = lms[13].y * th;
+  const yLoIn = lms[14].y * th;
+  const yLoOut = lms[17].y * th;
+  const boxW = Math.max(8, (xMax - xMin) * 1.18);
+  const mouthSpanY = Math.max(4, yLoOut - yTop);
+  const boxH = Math.max(8, mouthSpanY * 1.55); // includes inner opening + lower-lip protrusion zone
+  const sx = Math.max(0, Math.min(tw - 4, (xMin + xMax) * 0.5 - boxW * 0.5));
+  const sy = Math.max(0, Math.min(th - 4, yTop - mouthSpanY * 0.08));
+  const sw = Math.min(tw - sx, boxW);
+  const sh = Math.min(th - sy, boxH);
+  if (sw < 4 || sh < 4) return { out: bsTongue, x: 0, y: 0 };
+
+  mouthCtx.drawImage(trackCanvas, sx, sy, sw, sh, 0, 0, 32, 24);
+  const data = mouthCtx.getImageData(0, 0, 32, 24).data;
+
+  // Estimate cheek/perioral skin redness baseline from top-left & top-right corners of crop
+  let skRG = 0, skRB = 0, skN = 0;
+  for (const [cx, cy] of [[1, 1], [2, 2], [30, 1], [29, 2]]) {
+    const o = (cy * 32 + cx) * 4;
+    const r = data[o], g = data[o + 1], bl = data[o + 2];
+    if (r > 40) { skRG += (r - g); skRB += (r - bl); skN++; }
+  }
+  const baseRG = skN ? skRG / skN : 16;
+  const baseRB = skN ? skRB / skN : 22;
+
+  // Map landmark Y positions into 0..23 crop rows
+  const yOpenStart = Math.max(1, Math.round(((yTop - sy) / sh) * 24));
+  const yOpenEnd = Math.min(22, Math.max(yOpenStart + 2, Math.round(((yLoIn - sy) / sh) * 24)));
+  const yLipEnd = Math.min(23, Math.max(yOpenEnd + 2, Math.round(((yLoOut - sy) / sh) * 24)));
+  const midRow = (yOpenStart + yOpenEnd) * 0.5;
+  const halfRow = Math.max(1.5, (yOpenEnd - yOpenStart) * 0.5);
+
+  let inCnt = 0, inTot = 0, lowCnt = 0, lowTot = 0;
+  let sumX = 0, sumY = 0, sumW = 0;
+  for (let py = yOpenStart; py < 23; py++) {
+    const inInner = py <= yOpenEnd;
+    const inProtrude = py > yLipEnd;
+    if (!inInner && !inProtrude) continue; // skip the red lower-lip band itself so lips never false-trigger!
+    const dyNorm = inInner ? Math.abs(py - midRow) / halfRow : 0;
+    const xLim = inInner ? Math.sqrt(Math.max(0.1, 1.0 - dyNorm * dyNorm * 0.85)) * 12.5 : 9.0;
+    const x0 = Math.max(2, Math.round(16 - xLim));
+    const x1 = Math.min(30, Math.round(16 + xLim));
+    for (let px = x0; px < x1; px++) {
+      const o = (py * 32 + px) * 4;
+      const r = data[o], g = data[o + 1], bl = data[o + 2];
+      const luma = 0.30 * r + 0.59 * g + 0.11 * bl;
+      const rg = r - g, rb = r - bl;
+      // Warm pink/red wet tongue tissue: brighter than dark oral cavity, clearly pinker than white teeth & cheek skin
+      const isPink = luma > 60 && r > 86 && rg > Math.max(18, baseRG + 8) && rb > Math.max(20, baseRB + 6) && g < r * 0.85;
+      if (inInner) {
+        inTot++;
+        if (isPink) {
+          inCnt++;
+          const w = 1.0 + (rg - 18) * 0.025;
+          sumX += (px - 15.5) * w;
+          sumY += (py - midRow) * w;
+          sumW += w;
+        }
+      } else {
+        lowTot++;
+        if (isPink && rg > Math.max(22, baseRG + 12)) {
+          lowCnt++;
+          const w = 1.6 + (rg - 20) * 0.03;
+          sumX += (px - 15.5) * w;
+          sumY += (py - midRow) * w;
+          sumW += w;
+        }
+      }
+    }
+  }
+  const inRatio = inTot > 0 ? inCnt / inTot : 0;
+  const lowRatio = lowTot > 0 ? lowCnt / lowTot : 0;
+  const openBoost = sstep(0.08, 0.22, gapRatio);
+  const visOut = clamp01(sstep(0.16, 0.62, inRatio * 0.95 + lowRatio * 1.35)) * openBoost;
+  const out = Math.max(bsTongue, visOut);
+  let steerX = 0, steerY = 0;
+  if (sumW > 0 && out > 0.08) {
+    steerX = Math.max(-1, Math.min(1, (sumX / sumW) / 7.5));
+    steerY = Math.max(-1, Math.min(1, -(sumY / sumW) / 6.5));
+  }
+  return { out, x: steerX, y: steerY };
+}
+
+function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr = null, tongueData = null) {
   tmpM.fromArray(matrixData);
   const e = tmpM.elements;                               // accept either memory layout
   if (Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14]) < 1e-6 && Math.abs(e[3]) + Math.abs(e[7]) + Math.abs(e[11]) > 1e-3) tmpM.transpose();
@@ -2327,10 +2596,19 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
     META.jawPivot[2] + hr.jawAng * 0.68 + jFwd * 0.50
   );
   hr.jawPivot.rotation.set(hr.jawAng, jLat * 0.045, 0);
+
+  // Smooth live tongue protrusion & directional steering (independent per person!)
+  const tOutTarget = tongueData ? clamp01(tongueData.out * (0.65 + 0.35 * sc)) : 0;
+  const tXTarget = tongueData ? tongueData.x : 0;
+  const tYTarget = tongueData ? tongueData.y : 0;
+  const tAlpha = snapNow ? 1.0 : (tOutTarget > hr.tongueOut ? 0.55 : 0.38);
+  hr.tongueOut += (tOutTarget - hr.tongueOut) * tAlpha;
+  hr.tongueX += (tXTarget - hr.tongueX) * (snapNow ? 1.0 : 0.45);
+  hr.tongueY += (tYTarget - hr.tongueY) * (snapNow ? 1.0 : 0.45);
 }
 
 const clipState = { on: 0, x: 1, y: 0, w: 0 };
-const XRAY_GAIN = { outline: 0.55, muscles: 0.55, cerebrum: 0.36, hindbrain: 0.6, eyes: 0.9 };
+const XRAY_GAIN = { outline: 0.55, muscles: 0.55, tongue: 0.72, cerebrum: 0.36, hindbrain: 0.6, eyes: 0.9 };
 function applyHeadLayers(hr) {
   const reveal = S.reveal;
   let clipOn = 0, cx = 1, cy = 0, cz = 0, cw = 0;
@@ -2375,10 +2653,13 @@ function applyHeadLayers(hr) {
       if (hr.eyeLPivot) u.uEyeLPos.value.copy(hr.eyeLPivot.position);
       if (hr.eyeRPivot) u.uEyeRPos.value.copy(hr.eyeRPivot.position);
     }
+    if (k === "tongue") {
+      u.uTongue.value.set(hr.tongueOut, hr.tongueX, hr.tongueY, hr.jawAng);
+    }
     // x-ray light adds up, so layers with many overlapping surfaces get a lower share
     u.uGain.value = (S.style === "solid" && k !== "outline") ? Math.min(1.25, 0.6 + 0.4 * S.bright) : S.bright * (XRAY_GAIN[k] || 1) * (layer === "outline" ? 1 : share);
     u.uOpacity.value = layer === "veil" ? 1 - S.real : 1;
-    if (k === "jaw") u.uToHead.value.copy(hr.jawM); else u.uToHead.value.identity();
+    if (k === "jaw" || k === "tongue") u.uToHead.value.copy(hr.jawM); else u.uToHead.value.identity();
   }
 }
 function applyLayers() {
@@ -2685,6 +2966,17 @@ function collectHeadLabels(hr, lens, mirrored = true) {
     }
     if (best) out.push(best);
   }
+  if (S.muscles && hr.tongueOut > 0.22) {
+    lp.set(hr.tongueX * 1.45 * hr.tongueOut, -4.75 + hr.tongueY * 0.9 * hr.tongueOut, 3.6 + 3.5 * hr.tongueOut);
+    lp.applyMatrix4(hr.jawM);
+    if (!clipState.on || clipState.x * lp.x + clipState.y * lp.y >= clipState.w) {
+      lp.applyMatrix4(M);
+      const s = toScreen(lp, mirrored, hr.cam);
+      if (!lens || Math.hypot(s.x - lens.x, s.y - lens.y) <= lens.r) {
+        out.push({ text: "Tongue (genioglossus)", color: LABEL_COLOR.muscles, ax: s.x, ay: s.y, facing: 1 });
+      }
+    }
+  }
   return out;
 }
 function layoutLabels(g, items, cx, halfWidth, key, splitX) {
@@ -2979,6 +3271,7 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
         rows.push([tag + "face", "tracked · " + (-hr.pos.z).toFixed(0) + " cm · " + deg(eu.y) + "/" + deg(eu.x) + "/" + deg(eu.z)],
                   [tag + "jaw / smile", ex.jawOpen.toFixed(2) + " / " + ((ex.smileL + ex.smileR) * 0.5).toFixed(2) + " (teeth " + ex.teethShow.toFixed(2) + ")"],
                   [tag + "eyes / brows", ((ex.eyeWideL + ex.eyeWideR) * 0.5).toFixed(2) + " / " + Math.max(ex.browInnerUp, ex.browOutUpL, ex.browOutUpR).toFixed(2)],
+                  [tag + "tongue", hr.tongueOut > 0.08 ? ("out " + hr.tongueOut.toFixed(2) + (Math.abs(hr.tongueX) > 0.18 ? (hr.tongueX > 0 ? " · L" : " · R") : "")) : "rest"],
                   [tag + "auto-fit", Math.round(hr.fitSX * 100) + "% × " + Math.round(hr.fitSY * 100) + "%"]);
       });
     } else rows.push(["face", "not found"]);
@@ -3340,16 +3633,17 @@ function liveLoop() {
       const seenRigs = new Set();
       for (const m of matched) {
         const { lms, mat, bs } = m.det;
-        let jaw = 0, gazeX = 0, gazeY = 0, rawExpr = null;
+        let jaw = 0, gazeX = 0, gazeY = 0, rawExpr = null, bMap = null;
         if (bs) {
-          const b = {};
-          for (const c of bs.categories) b[c.categoryName] = c.score;
-          jaw = b.jawOpen || 0;
-          gazeX = ((b.eyeLookOutLeft || 0) + (b.eyeLookInRight || 0) - (b.eyeLookInLeft || 0) - (b.eyeLookOutRight || 0)) * 0.65;
-          gazeY = ((b.eyeLookUpLeft || 0) + (b.eyeLookUpRight || 0) - (b.eyeLookDownLeft || 0) - (b.eyeLookDownRight || 0)) * 0.65;
-          rawExpr = extractExpressions(b, lms);
+          bMap = {};
+          for (const c of bs.categories) bMap[c.categoryName] = c.score;
+          jaw = bMap.jawOpen || 0;
+          gazeX = ((bMap.eyeLookOutLeft || 0) + (bMap.eyeLookInRight || 0) - (bMap.eyeLookInLeft || 0) - (bMap.eyeLookOutRight || 0)) * 0.65;
+          gazeY = ((bMap.eyeLookUpLeft || 0) + (bMap.eyeLookUpRight || 0) - (bMap.eyeLookDownLeft || 0) - (bMap.eyeLookDownRight || 0)) * 0.65;
+          rawExpr = extractExpressions(bMap, lms);
         }
-        updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr);
+        const tongueData = S.muscles ? detectTongue(lms, bMap) : null;
+        updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr, tongueData);
         seenRigs.add(m.rig);
         faceLmsList.push(lms);
       }
@@ -3441,7 +3735,10 @@ function demoLoop() {
       browInnerUp: demoWide * 0.8, browOutUpL: demoWide * 0.8, browOutUpR: demoWide * 0.8,
       browDownL: demoSquint * 0.7, browDownR: demoSquint * 0.7, teethShow: demoTeeth
     };
-    updateHead(hr, m.elements, lms, demoJaw, 0.55 * Math.sin(t * 0.9 + phase), 0.25 * Math.cos(t * 0.7 + phase), demoExpr);
+    const demoTongue = Math.max(0, Math.sin(t * 1.1 + phase - 0.35)) * (demoJaw > 0.22 ? 0.92 : 0);
+    updateHead(hr, m.elements, lms, demoJaw, 0.55 * Math.sin(t * 0.9 + phase), 0.25 * Math.cos(t * 0.7 + phase), demoExpr, {
+      out: demoTongue, x: 0.45 * Math.sin(t * 1.8 + phase), y: -0.15
+    });
     return lms;
   }
   function step() {

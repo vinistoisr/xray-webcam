@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>X-Ray Mirror — Virtual Webcam Filter</title>
 <style>
   :root {
@@ -27,6 +27,7 @@
   .stage video, .stage canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
   #video { object-fit:cover; transform:scaleX(-1); }
   #shade, #gl { transform:scaleX(-1); pointer-events:none; }
+  .stage.rear-cam #video, .stage.rear-cam #shade, .stage.rear-cam #gl { transform:none; }
   #hud { pointer-events:none; }
 
   /* Floating Stage Status Bar */
@@ -225,12 +226,49 @@
              font-size:11.5px; color:var(--dim); line-height:1.45; }
   .infopop p { margin:0 0 7px; } .infopop p:last-child { margin:0; }
 
+  .dock-close { display:none; font:600 12px inherit; padding:5px 11px; border-radius:999px; border:1px solid var(--line2);
+                background:var(--card2); color:var(--fg); cursor:pointer; }
+  .drawer-handle { display:none; width:38px; height:4px; border-radius:999px; background:rgba(255,255,255,.22); margin:0 auto 4px; flex:none; }
+  .drawer-backdrop { display:none; position:fixed; inset:0; z-index:45; background:rgba(3,6,12,.52); }
+  #camFlipBtn { display:none; }
+  body.is-mobile #camFlipBtn { display:inline-flex; }
+  body.is-mobile .pill, body.is-mobile .iconpill, body.is-mobile .stage-quick {
+    backdrop-filter:none; -webkit-backdrop-filter:none; background:rgba(10,14,24,.88);
+  }
+
   [hidden] { display:none !important; }
   @media (max-width:860px) {
-    html,body { overflow:auto; }
-    .wrap { flex-direction:column; height:auto; }
-    .stagecol { height:auto; }
-    aside { width:100%; height:auto; border-left:0; border-top:1px solid var(--line); }
+    html,body { overflow:hidden; height:100%; }
+    .wrap { position:relative; width:100vw; height:100dvh; overflow:hidden; flex-direction:column; }
+    .stagecol { width:100%; height:100%; padding:0; background:#05070c; }
+    .stage { width:min(100vw, calc(100dvh * var(--ar, 0.75))); max-height:100dvh;
+             border:0; border-radius:0; box-shadow:none; }
+    .stage-hud { position:fixed; top:max(10px, env(safe-area-inset-top)); left:10px; right:10px; z-index:30; gap:6px; }
+    #status { min-width:0; max-width:44vw; padding:6px 10px; font-size:11.5px; }
+    #statusText { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    #stagePipBtn, #stageCleanBtn { display:none !important; }
+    .iconpill { padding:7px 11px; font-size:12px; }
+    #dockToggleBtn { background:rgba(103,204,255,.22); border-color:rgba(103,204,255,.55); color:#e8f7ff; font-weight:700; }
+    .stage-quick { position:fixed; bottom:max(12px, env(safe-area-inset-bottom)); left:10px; right:10px;
+                   transform:none; max-width:none; z-index:30; overflow-x:auto; -webkit-overflow-scrolling:touch;
+                   scrollbar-width:none; justify-content:flex-start; padding:5px 6px; gap:5px; }
+    .stage-quick::-webkit-scrollbar { display:none; }
+    .qbtn { padding:7px 11px; font-size:12px; flex:none; }
+    aside { position:fixed; left:0; right:0; bottom:0; width:100%; height:min(74dvh, 620px); z-index:50;
+            border-left:0; border-top:1px solid var(--line2); border-radius:18px 18px 0 0;
+            padding:10px 14px max(14px, env(safe-area-inset-bottom));
+            box-shadow:0 -18px 50px rgba(0,0,0,.78);
+            transform:translateY(105%); transition:transform .24s cubic-bezier(.22,1,.36,1); }
+    body.dock-collapsed aside { display:flex; }
+    body.mobile-drawer-open aside { transform:translateY(0); }
+    body.mobile-drawer-open .drawer-backdrop { display:block; }
+    .drawer-handle { display:block; }
+    .dock-close { display:inline-flex; align-items:center; gap:4px; }
+    #vcamQuickBtn { display:none; }
+    .menu { -webkit-overflow-scrolling:touch; }
+    details.acc > summary { padding:11px 12px; }
+    label.tog { padding:9px 10px; font-size:12.5px; }
+    .presets button { padding:8px 4px; font-size:12px; }
   }
 </style>
 </head>
@@ -246,9 +284,10 @@
         <div class="pill" id="status"><span class="sdot"></span><span id="statusText">Click Start camera to begin</span></div>
         <div class="stage-actions">
           <span class="pill" id="fpsChip" hidden>0 fps</span>
+          <button class="iconpill" id="camFlipBtn" type="button" title="Switch front / rear camera">↺ Flip</button>
           <button class="iconpill" id="stagePipBtn" type="button" disabled title="Floating Picture-in-Picture preview (keeps webcam at 30fps in background)">PiP</button>
           <button class="iconpill" id="stageCleanBtn" type="button" title="Hide controls for full-screen or OBS capture">Clean</button>
-          <button class="iconpill" id="dockToggleBtn" type="button" title="Collapse or expand right control panel">Panel ▸</button>
+          <button class="iconpill" id="dockToggleBtn" type="button" title="Open or collapse control panel">Panel ▸</button>
         </div>
       </div>
       <div class="stage-quick" id="stageQuick">
@@ -270,12 +309,15 @@
     </div>
   </div>
 
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
   <aside>
+    <div class="drawer-handle"></div>
     <div class="dock-head">
       <div class="brand"><span class="brand-dot"></span><h1>X-Ray Mirror</h1></div>
       <div class="head-right">
         <button class="vcam-pill" id="vcamQuickBtn" type="button" disabled title="Start or stop streaming to Windows Virtual Camera"><span class="vdot"></span><span id="vcamQuickText">Virtual Cam</span></button>
         <button class="info-btn" id="infoBtn" type="button" title="About &amp; attribution">?</button>
+        <button class="dock-close" id="dockCloseBtn" type="button">✕ Done</button>
       </div>
     </div>
 
@@ -469,7 +511,13 @@ const URL_PARAMS = new URLSearchParams(location.search);
 const DEMO = location.hash === "#demo" || URL_PARAMS.has("demo");   // built-in test scene, no camera needed
 const CLEAN = URL_PARAMS.get("clean") === "1";
 const DRYRUN = URL_PARAMS.get("dryrun") === "1";
+const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+                  (navigator.maxTouchPoints > 1 && Math.min(screen.width, screen.height) <= 900);
+const isMobileLayout = () => window.innerWidth <= 860;
+if (IS_MOBILE) document.body.classList.add("is-mobile");
 if (CLEAN) document.body.classList.add("clean");
+let needRedraw = true;
+let mobileFacing = "user";
 const THREE_URL = "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
 const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 const MODELS = "https://storage.googleapis.com/mediapipe-models/";
@@ -480,14 +528,17 @@ const META = JSON.parse($("meshmeta").textContent);
 
 // ------------------------------ settings ------------------------------
 const DEFAULTS = { skull: true, brain: true, muscles: true, eyes: true, outline: true,
-                   hands: true, handLigaments: true, autoFit: true, peopleMode: "auto", quality: "high",
+                   hands: true, handLigaments: true, autoFit: true,
+                   peopleMode: IS_MOBILE ? "1" : "auto",
+                   quality: IS_MOBILE ? "standard" : "high",
                    style: "solid", bright: 1, exprScale: 1.0, real: 0.12, feather: 0.2, reveal: "whole", cut: 0.5, showdata: false,
                    fs: 1, fw: 1, fh: 1, fd: 1, fx: 0, fy: 0, fz: 0, labels: false,
                    eyeColor: "#38a8ff", eyeColorR: "#2ecc71", eyeHetero: false, eyeSize: 0.43,
-                   outRes: "1280x720", mirrorOut: false, includeHud: true, camId: "" };
+                   outRes: IS_MOBILE ? "640x480" : "1280x720", mirrorOut: false, includeHud: true, camId: "" };
+const STORE_KEY = IS_MOBILE ? "xr_settings_mobile_v1" : "xr_settings_v2";
 let S = Object.assign({}, DEFAULTS);
-try { Object.assign(S, JSON.parse(localStorage.getItem("xr_settings_v2") || "{}")); } catch (e) {}
-function save() { try { localStorage.setItem("xr_settings_v2", JSON.stringify(S)); } catch (e) {} }
+try { Object.assign(S, JSON.parse(localStorage.getItem(STORE_KEY) || "{}")); } catch (e) {}
+function save() { try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch (e) {} }
 const LAYERS = ["skull", "brain", "muscles", "eyes", "outline", "hands", "handLigaments"];
 const SLIDERS = ["bright", "exprScale", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz", "eyeSize"];
 
@@ -561,6 +612,7 @@ function syncUI() {
   const pTag = pm === "auto" ? (activeMaxFaces > 1 ? "Auto(2P)" : "Auto") : (pm === "2" ? "2P" : "1P");
   $("sum_fit").textContent = (S.autoFit === false ? "Manual" : "Auto") + " · " + pTag + (fitCustom ? " · " + Math.round(S.fs * 100) + "%" : "");
   $("sum_data").textContent = S.showdata ? "On" : "Off";
+  needRedraw = true;
 }
 function resetHeadSnaps() {
   for (const hr of headRigs) { hr.needSnap = true; hr.autoAsp = 1; }
@@ -587,7 +639,10 @@ function applyPeopleMode() {
   const pm = S.peopleMode || "auto";
   if (pm === "2") setTrackerCapacity(2);
   else if (pm === "1") setTrackerCapacity(1);
-  else setTrackerCapacity(1); // Auto starts at blazing-fast 1P and upgrades seamlessly when 2nd person appears
+  else {
+    setTrackerCapacity(1); // Auto starts at blazing-fast 1P and upgrades seamlessly when 2nd person appears
+    if (!faceDetector) ensureFaceDetector();
+  }
 }
 for (const k of LAYERS) $("L_" + k).onchange = e => { S[k] = e.target.checked; save(); syncUI(); };
 for (const b of $("style").children) b.onclick = () => { S.style = b.dataset.style; save(); syncUI(); applyStyle(); };
@@ -610,10 +665,28 @@ $("outRes").onchange = async e => {
 };
 $("cleanBtn").onclick = $("stageCleanBtn").onclick = () => document.body.classList.add("clean");
 $("cleanExit").onclick = () => document.body.classList.remove("clean");
+function syncDockButton() {
+  const btn = $("dockToggleBtn");
+  if (isMobileLayout()) {
+    const open = document.body.classList.contains("mobile-drawer-open");
+    btn.textContent = open ? "✕ Close" : "⚙ Controls";
+  } else {
+    document.body.classList.remove("mobile-drawer-open");
+    const collapsed = document.body.classList.contains("dock-collapsed");
+    btn.textContent = collapsed ? "◂ Panel" : "Panel ▸";
+  }
+}
 $("dockToggleBtn").onclick = () => {
-  const collapsed = document.body.classList.toggle("dock-collapsed");
-  $("dockToggleBtn").textContent = collapsed ? "◂ Panel" : "Panel ▸";
+  if (isMobileLayout()) document.body.classList.toggle("mobile-drawer-open");
+  else document.body.classList.toggle("dock-collapsed");
+  syncDockButton();
 };
+$("dockCloseBtn").onclick = $("drawerBackdrop").onclick = () => {
+  document.body.classList.remove("mobile-drawer-open");
+  syncDockButton();
+};
+window.addEventListener("resize", syncDockButton);
+syncDockButton();
 for (const b of document.querySelectorAll("[data-qtog]")) b.onclick = () => {
   const k = b.dataset.qtog; S[k] = !S[k]; save(); syncUI();
 };
@@ -672,10 +745,6 @@ let hudDirty = false, shadeDirty = false;
 const trackCanvas = document.createElement("canvas");
 trackCanvas.width = 426; trackCanvas.height = 240;
 const trackCtx = trackCanvas.getContext("2d", { alpha: false, desynchronized: true });
-// Compact 48×48 roll-aligned CPU-readback canvas for high-accuracy tongue silhouette & shape tracking (<0.25 ms!)
-const mouthCanvas = document.createElement("canvas");
-mouthCanvas.width = 48; mouthCanvas.height = 48;
-const mouthCtx = mouthCanvas.getContext("2d", { willReadFrequently: true });
 const outCanvas = document.createElement("canvas");
 outCanvas.width = 1280; outCanvas.height = 720;
 const outCtx = outCanvas.getContext("2d", { alpha: false });
@@ -1249,198 +1318,6 @@ function makeMuscleMat(xray, solid, featOffArr) {
   });
 }
 
-// ------------------------------ 3D anatomical muscular tongue ------------------------------
-const TONGUE_VERT = `
-attribute vec4 aTongueMeta; // x: u (0=root, 1=tip), y: lateral (-1..+1), z: dorsal (0=ventral, 1=dorsal), w: sulcus depth
-uniform mat4 uToHead;
-uniform vec4 uTongue;       // x: out (0..1.25), y: steerX (-1.25..+1.25), z: steerY (-1.1..+1.2), w: jawAng
-uniform vec4 uTongueShape;  // x: widthScale (0.45..1.40), y: pointy (0..1), z: curl/taco (0..1), w: tipCurl (-1..+1)
-varying vec3 vN; varying vec3 vV; varying vec3 vL; varying vec4 vMeta; varying float vAct;
-void main() {
-  vec3 p = position;
-  vec3 n = normal;
-  float u = aTongueMeta.x;
-  float lat = aTongueMeta.y;
-  float outAmt = clamp(uTongue.x, 0.0, 1.25);
-  float steerX = uTongue.y;
-  float steerY = uTongue.z;
-  float widthScale = clamp(uTongueShape.x, 0.45, 1.40);
-  float pointy = clamp(uTongueShape.y, 0.0, 1.0);
-  float curl = clamp(uTongueShape.z, 0.0, 1.0);
-  float tipCurl = clamp(uTongueShape.w, -1.0, 1.0);
-  float bend = u * u;
-  float blade = smoothstep(0.14, 0.72, u);
-  float shapeGate = smoothstep(0.06, 0.34, outAmt);
-
-  // 1) Dynamic blade width, tip pointiness, and muscular-hydrostat elongation
-  float wMod = mix(1.0, widthScale, blade * shapeGate);
-  float tipTaper = 1.0 - pointy * 0.56 * pow(smoothstep(0.40, 1.0, u), 1.32) * shapeGate;
-  p.x *= wMod * tipTaper;
-  float hydroLen = 1.0 + pointy * 0.14;
-
-  // 2) U-roll ("taco tongue") lateral curl: outer edges roll UP & IN, central channel deepens
-  float curlAmt = curl * blade * shapeGate;
-  float absLat = abs(lat);
-  float edgeUp = smoothstep(0.24, 0.96, absLat);
-  float centerDip = 1.0 - smoothstep(0.0, 0.58, absLat);
-  p.x *= (1.0 - 0.38 * curlAmt * edgeUp);
-  float curlDy = curlAmt * (0.76 * edgeUp - 0.24 * centerDip + 0.24);
-
-  // 3) Forward protrusion first so we know exact Z relative to lower incisors (z<=5.10, y<=-4.22) and lower lip (z<=5.55)
-  p.z += outAmt * hydroLen * (0.65 * u + 4.15 * pow(u, 1.12));
-
-  // 4) Arch cleanly UP and OVER lower teeth & lower lip shelf; ONLY droop/steer downward AFTER clearing lower lip (z > 5.65)
-  float archGate = smoothstep(0.03, 0.34, outAmt);
-  float overRidge = smoothstep(3.30, 4.35, p.z) * (1.0 - smoothstep(5.70, 6.85, p.z));
-  float liftOverLip = archGate * (0.38 * sin(u * 3.14159) + 0.72 * smoothstep(0.18, 0.78, u)) + overRidge * 0.48 * archGate;
-  float pastLip = smoothstep(5.65, 6.85, p.z);
-  float upAmount = max(0.0, steerY);
-  float downAmount = max(0.0, -steerY);
-  float droopOutside = -(0.50 + 1.25 * downAmount) * pastLip * smoothstep(0.32, 1.0, outAmt) * (1.0 - smoothstep(0.05, 0.55, upAmount));
-  float upCurve = upAmount * (1.75 * bend + 0.65 * pow(u, 3.0)) * outAmt;
-  float tipBendY = tipCurl * (tipCurl >= 0.0 ? 0.55 : 0.65 * pastLip) * pow(smoothstep(0.55, 1.0, u), 1.6) * outAmt;
-
-  p.y += liftOverLip + droopOutside + upCurve + tipBendY + curlDy;
-  p.x += steerX * (1.85 * pow(u, 1.55) + 0.55 * pow(u, 2.6)) * outAmt;
-
-  // Approximate deformed normal for crisp highlights on curled edges, bent tips, and dorsal groove
-  n.x -= steerX * 0.45 * outAmt * u + sign(lat) * curlAmt * 0.65 * edgeUp;
-  n.y -= (upAmount * 0.45 - downAmount * 0.35 * pastLip) * outAmt * u;
-  n = normalize(n);
-
-  vMeta = vec4(aTongueMeta.x, aTongueMeta.y, aTongueMeta.z, clamp(aTongueMeta.w + curlAmt * centerDip * 0.85, 0.0, 1.0));
-  vAct = clamp(outAmt * (0.35 + 0.65 * u) + curlAmt * 0.25, 0.0, 1.0);
-  vL = (uToHead * vec4(p, 1.0)).xyz;
-  vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  vN = normalize(normalMatrix * n);
-  vV = normalize(-mv.xyz);
-  gl_Position = projectionMatrix * mv;
-}`;
-
-const TONGUE_FRAG = `
-uniform vec3 uColor;
-uniform float uOpacity, uGain, uMode, uClipOn, uFeather, uCutSoft, uBloom;
-uniform vec4 uClip;
-varying vec3 vN; varying vec3 vV; varying vec3 vL; varying vec4 vMeta; varying float vAct;
-void main() {
-  float soft = 1.0;
-  if (uClipOn > 0.5) {
-    float dcut = dot(uClip.xyz, vL) - uClip.w;
-    if (dcut < 0.0) discard;
-    if (uCutSoft > 0.001) soft *= smoothstep(0.0, uCutSoft, dcut);
-  }
-  vec3 n = normalize(vN);
-  vec3 v = normalize(vV);
-  float ndv = abs(dot(n, v));
-  if (uFeather > 0.001) soft *= smoothstep(0.0, uFeather * 0.75, ndv);
-
-  float u = vMeta.x;
-  float lat = vMeta.y;
-  float dorsal = vMeta.z;
-  float sulcus = vMeta.w;
-
-  // Superior longitudinal & transverse muscular striations + fine dorsal papillae texture
-  float fibers = 0.5 + 0.25 * sin(lat * 22.0 + sin(u * 9.0) * 0.8) + 0.16 * sin(lat * 48.0 - u * 6.0);
-  float papillae = 0.5 + 0.28 * sin(u * 58.0 + sin(lat * 34.0)) * cos(lat * 46.0 + u * 22.0);
-  float groove = mix(0.35, 1.0, smoothstep(0.15, 0.85, fibers));
-  float rootTendon = (1.0 - smoothstep(0.0, 0.26, u)) * (1.0 - dorsal * 0.55); // hyoid/genioglossus aponeurosis at root
-  float ao = (0.72 + 0.28 * dorsal) * (1.0 - sulcus * 0.28) * (0.68 + 0.32 * smoothstep(0.0, 0.25, u));
-
-  if (uMode > 0.5) {
-    vec3 fn = gl_FrontFacing ? n : -n;
-    vec3 l1 = normalize(vec3(0.38, 0.58, 0.72));
-    vec3 l2 = normalize(vec3(-0.55, 0.20, 0.52));
-    float d1 = max(dot(fn, l1), 0.0);
-    float wrap = pow(clamp((dot(fn, l1) + 0.48) / 1.48, 0.0, 1.0), 1.35);
-    float d2 = max(dot(fn, l2), 0.0) * 0.28;
-    float rim = pow(1.0 - ndv, 2.2);
-
-    // Striated crimson genioglossus underside transitioning to textured vascular muscular dorsum
-    vec3 muscDeep = vec3(0.48, 0.11, 0.14);
-    vec3 muscBright = vec3(0.84, 0.27, 0.30);
-    vec3 ventralCol = mix(muscDeep, muscBright, groove);
-    vec3 dorsalCol = mix(vec3(0.62, 0.18, 0.23), vec3(0.90, 0.38, 0.42), 0.45 + 0.35 * papillae + 0.20 * groove);
-    vec3 baseCol = mix(ventralCol, dorsalCol, dorsal * 0.72);
-    // Subtle median lingual septum / hyoid fibrous root accent
-    baseCol = mix(baseCol, vec3(0.86, 0.78, 0.76), rootTendon * 0.55);
-    baseCol = mix(baseCol, vec3(0.96, 0.44, 0.42), vAct * 0.18);
-
-    // Moist muscular mucosa specular sheen
-    vec3 h1 = normalize(l1 + v);
-    float spec = pow(max(dot(fn, h1), 0.0), mix(36.0, 64.0, dorsal)) * (0.28 + 0.22 * papillae);
-    vec3 lit = baseCol * ao * (0.28 + 0.48 * d1 + 0.32 * wrap + d2) * uGain
-             + vec3(0.76, 0.28, 0.30) * rim * 0.42 * ao
-             + vec3(1.0, 0.94, 0.94) * spec * ao;
-    lit = (lit * (2.51 * lit + 0.03)) / (lit * (2.43 * lit + 0.59) + 0.14);
-    gl_FragColor = vec4(lit, uOpacity * soft);
-  } else {
-    float rim = pow(1.0 - ndv, 1.85);
-    float bloom = 1.0 + uBloom * (0.22 + 0.48 * pow(1.0 - ndv, 1.3));
-    vec3 xCol = mix(uColor, vec3(1.0, 0.62, 0.68), dorsal * 0.35 + vAct * 0.35);
-    float fiberGlow = 0.72 + 0.40 * groove;
-    float a = clamp((0.06 + 0.90 * rim) * fiberGlow * (1.0 + 0.35 * vAct) * uGain * uOpacity * ao * bloom, 0.0, 1.0);
-    gl_FragColor = vec4(xCol, a * soft);
-  }
-}`;
-
-function makeTongueMat() {
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      uColor: { value: new THREE.Color(0xff6b5e) },
-      uOpacity: { value: 1 }, uGain: { value: 1 }, uMode: { value: 0 }, uFeather: { value: 0 }, uCutSoft: { value: 0 }, uBloom: { value: 0 },
-      uClipOn: { value: 0 }, uClip: { value: new THREE.Vector4(1, 0, 0, 0) },
-      uToHead: { value: new THREE.Matrix4() },
-      uTongue: { value: new THREE.Vector4(0, 0, 0, 0) },
-      uTongueShape: { value: new THREE.Vector4(1, 0, 0, 0) }
-    },
-    vertexShader: TONGUE_VERT, fragmentShader: TONGUE_FRAG, side: THREE.DoubleSide, transparent: true,
-    depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending
-  });
-}
-
-function makeTongueGeo() {
-  // Anatomical 3D muscular tongue in head-local cm, tucked cleanly behind inner lower dental arch at rest (z: -0.5..+3.20, y: -5.10..-4.20)
-  const segU = 18, segV = 18;
-  const pos = [], meta = [], idx = [];
-  for (let i = 0; i <= segU; i++) {
-    const u = i / segU;
-    // Centerline curves from deep hyoid/genioglossus root up into dorsum, then smoothly behind lower incisors
-    const cz = -0.5 + u * 3.70;
-    const cy = -5.10 + 0.92 * Math.sin(u * Math.PI * 0.85) - 0.10 * u * u;
-    // Natural rounded human U-shaped tongue tip (never pointy!)
-    const tipRound = Math.sqrt(Math.max(0.004, 1.0 - Math.pow(Math.max(0, (u - 0.54) / 0.46), 2.0)));
-    const rootTaper = 0.74 + 0.26 * sstep(0.0, 0.26, u);
-    const halfW = 1.52 * rootTaper * tipRound;
-    const thickTop = (0.48 * (0.80 + 0.20 * Math.sin(u * Math.PI)) * Math.pow(tipRound, 0.65)) * (1.0 - 0.28 * u * u);
-    const thickBot = (0.38 * (1.0 - 0.52 * u) * Math.pow(tipRound, 0.70));
-    for (let j = 0; j <= segV; j++) {
-      const a = (j / segV) * Math.PI * 2;
-      const ca = Math.cos(a), sa = Math.sin(a); // ca = lateral (-1..1), sa = vertical (-1 ventral..+1 dorsal)
-      const dorsal = sstep(-0.15, 0.35, sa);
-      // Anatomical median lingual sulcus (gentle groove down the dorsal midline)
-      const sulcus = dorsal * Math.exp(-(ca * ca) * 11.0) * sstep(0.08, 0.30, u) * (1.0 - sstep(0.84, 1.0, u));
-      const x = ca * halfW;
-      const y = cy + (sa >= 0 ? sa * thickTop : sa * thickBot) - sulcus * 0.11;
-      const z = cz + (1.0 - ca * ca) * 0.14 * sstep(0.65, 1.0, u);
-      pos.push(x, y, z);
-      meta.push(u, ca, dorsal, sulcus);
-    }
-  }
-  const stride = segV + 1;
-  for (let i = 0; i < segU; i++) {
-    for (let j = 0; j < segV; j++) {
-      const a = i * stride + j, b = a + stride;
-      idx.push(a, a + 1, b, b, a + 1, b + 1);
-    }
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-  geo.setAttribute("aTongueMeta", new THREE.Float32BufferAttribute(meta, 4));
-  geo.setIndex(idx);
-  geo.computeVertexNormals();
-  return geo;
-}
-
 // ------------------------------ 3D hand bones, muscles, tendons & ligaments ------------------------------
 const HAND_BONE_VERT = `
 varying vec3 vN; varying vec3 vP;
@@ -1960,8 +1837,8 @@ function decodeMeshes() {
 }
 
 function buildScene() {
-  // preserveDrawingBuffer:false avoids a full-HD framebuffer copy every frame (virtual cam composites synchronously right after render!)
-  renderer = new THREE.WebGLRenderer({ canvas: $("gl"), alpha: true, antialias: true, powerPreference: "high-performance", preserveDrawingBuffer: false });
+  // preserveDrawingBuffer:false avoids a full-HD framebuffer copy every frame; disable MSAA on mobile tile GPUs for 3-4× faster fillrate!
+  renderer = new THREE.WebGLRenderer({ canvas: $("gl"), alpha: true, antialias: !IS_MOBILE, powerPreference: "high-performance", preserveDrawingBuffer: false });
   renderer.setClearColor(0x000000, 0);
   renderer.autoClear = false;
   handScene = new THREE.Scene();
@@ -1971,7 +1848,6 @@ function buildScene() {
   const geos = decodeMeshes();
   analyzeAnatomy(geos);
   const eyeGeo = makeEyeGeo();
-  const tongueGeo = makeTongueGeo();
 
   // Build MAX_HEADS (2) independent head rigs sharing the same GPU geometries, each with its own scene,
   // auto-fitted projection camera, non-rigid 8-feature alignment field, and independent live expressions.
@@ -1995,9 +1871,6 @@ function buildScene() {
     add("cranium", geos.cranium, "skull", 0xbfe3ff, 0xe9e2cf, 3, null, undefined, makeBoneMat(0xbfe3ff, 0xe9e2cf, true, hr.featOff, true));
     const jaw = add("jaw", geos.jaw, "skull", 0xbfe3ff, 0xe9e2cf, 3, hr.jawPivot, undefined, makeBoneMat(0xbfe3ff, 0xe9e2cf, false, hr.featOff, false));
     jaw.position.fromArray(META.jawPivot).multiplyScalar(-1);
-    const tongue = add("tongue", tongueGeo, "muscles", 0xff6b5e, 0xc2484c, 3.5, hr.jawPivot, undefined, makeTongueMat());
-    tongue.position.fromArray(META.jawPivot).multiplyScalar(-1);
-    hr.meshes.tongue.closed = true;
     // Detailed 3D eyeballs positioned at orbital centers, dynamically locked to user's real eye/iris landmarks every frame
     hr.eyeLPivot = new THREE.Group(); hr.eyeLPivot.position.set(3.023, 2.318, 2.115); hr.group.add(hr.eyeLPivot);
     hr.eyeRPivot = new THREE.Group(); hr.eyeRPivot.position.set(-3.138, 2.419, 2.166); hr.group.add(hr.eyeRPivot);
@@ -2079,10 +1952,13 @@ function resize() {
   const out = parseOutRes();
   const srcAr = (video.videoWidth && video.videoHeight) ? (video.videoWidth / video.videoHeight) : (out.w / out.h);
   stage.style.setProperty("--ar", srcAr.toFixed(4));
-  // Render internally at target virtual-cam resolution matching the camera aspect ratio so
-  // outgoing webcam frames stay sharp HD even if the control window is resized small.
+  // Cap mobile internal WebGL canvas cleanly (portrait or landscape) so mobile GPUs sustain 30-60 fps effortlessly!
   let rw, rh;
-  if (srcAr >= out.w / out.h) {
+  if (IS_MOBILE) {
+    const maxSide = S.quality === "ultra" ? 840 : S.quality === "high" ? 720 : 600;
+    if (srcAr >= 1) { rw = maxSide; rh = Math.max(2, Math.round(maxSide / srcAr)); }
+    else { rh = maxSide; rw = Math.max(2, Math.round(maxSide * srcAr)); }
+  } else if (srcAr >= out.w / out.h) {
     rw = out.w;
     rh = Math.max(2, Math.round(out.w / srcAr));
   } else {
@@ -2092,8 +1968,10 @@ function resize() {
   W = rw; H = rh;
   if (renderer) {
     const dpr = window.devicePixelRatio || 1;
-    // Smart pixel ratio keeps HD crispness without choking HiDPI GPUs at 4K fillrates
-    const pr = S.quality === "ultra" ? Math.min(dpr, 1.35) : S.quality === "standard" ? 0.85 : 1.0;
+    // Smart pixel ratio keeps HD crispness without choking HiDPI desktop or mobile GPUs
+    const pr = IS_MOBILE
+      ? (S.quality === "ultra" ? Math.min(dpr, 1.35) : S.quality === "high" ? Math.min(dpr, 1.15) : 1.0)
+      : (S.quality === "ultra" ? Math.min(dpr, 1.35) : S.quality === "standard" ? 0.85 : 1.0);
     renderer.setPixelRatio(pr);
     renderer.setSize(W, H, false);
     cam.aspect = W / H; cam.updateProjectionMatrix(); baseProj = cam.projectionMatrix.clone();
@@ -2103,16 +1981,19 @@ function resize() {
     ortho.right = W; ortho.top = H; ortho.updateProjectionMatrix();
   }
   for (const id of ["shade", "hud"]) { const c = $(id); c.width = W; c.height = H; }
-  if (outCanvas.width !== out.w || outCanvas.height !== out.h) {
-    outCanvas.width = out.w; outCanvas.height = out.h;
+  if (!IS_MOBILE || vcamLive || pipActive) {
+    if (outCanvas.width !== out.w || outCanvas.height !== out.h) {
+      outCanvas.width = out.w; outCanvas.height = out.h;
+    }
+    if (lensCanvas.width !== W || lensCanvas.height !== H) {
+      lensCanvas.width = W; lensCanvas.height = H;
+    }
   }
-  if (lensCanvas.width !== W || lensCanvas.height !== H) {
-    lensCanvas.width = W; lensCanvas.height = H;
-  }
-  const th = 240, tw = Math.max(160, Math.round(th * srcAr));
+  const th = IS_MOBILE ? 180 : 240, tw = Math.max(140, Math.round(th * srcAr));
   if (trackCanvas.width !== tw || trackCanvas.height !== th) {
     trackCanvas.width = tw; trackCanvas.height = th;
   }
+  needRedraw = true;
 }
 new ResizeObserver(resize).observe(stage);
 
@@ -2137,10 +2018,6 @@ function createHeadState(id) {
     pos: null, quat: null, scl: null,
     fitS: 1, fitSX: 1, fitSY: 1, autoAsp: 1, fitX: 0, fitY: 0,
     jaw: 0, jawAng: 0, eyeScale: 1, gazeX: 0, gazeY: 0,
-    tongueOut: 0, tongueX: 0, tongueY: 0,
-    tongueWidth: 1, tonguePointy: 0, tongueCurl: 0, tongueTipCurl: 0,
-    tongueActive: false, tongueTipScreen: null,
-    tongueCalib: { lipY: 120, lipCr: 152, lipCb: 118, chinY: 95, chinCr: 136, chinCb: 124, chinRG: 10, nClosed: 0 },
     lms: null, cx: 0.5, cy: 0.5,
     expr: makeExprState(), featOff: null,
     scene: null, cam: null, group: null, jawPivot: null,
@@ -2335,439 +2212,7 @@ function matchHandsToRigs(hands, sides, rigs) {
   return assigned;
 }
 
-// Exact MediaPipe 20-pt inner & outer lip contours for roll-aligned tongue silhouette & shape tracking
-const LIP_IN_TOP  = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308];
-const LIP_IN_BOT  = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308];
-const LIP_OUT_TOP = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291];
-const LIP_OUT_BOT = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291];
-const _tCls  = new Uint8Array(48 * 48);    // 0=none, 1=lip bridge, 2=in-mouth seed, 3=exterior tongue
-const _tZone = new Uint8Array(48 * 48);    // 0=inMouth, 1=lowerLip, 2=upperLip, 3=exterior
-const _tVis  = new Uint8Array(48 * 48);
-const _tLum  = new Float32Array(48 * 48);
-const _tQ    = new Int16Array(48 * 48);
-const _yInT  = new Float32Array(48);
-const _yInB  = new Float32Array(48);
-const _yOutT = new Float32Array(48);
-const _yOutB = new Float32Array(48);
-const _slMin = new Float32Array(8);
-const _slMax = new Float32Array(8);
-
-function sampleLipPolyline(ids, lms, toCropFn, outArr, fallbackFn) {
-  const pts = [];
-  for (let i = 0; i < ids.length; i++) {
-    const lm = lms[ids[i]];
-    if (lm) pts.push(toCropFn(lm));
-  }
-  if (pts.length < 2) {
-    for (let x = 0; x < 48; x++) outArr[x] = fallbackFn(x);
-    return { x0: 10, x1: 38 };
-  }
-  pts.sort((a, b) => a[0] - b[0]);
-  const x0 = pts[0][0], x1 = pts[pts.length - 1][0];
-  let seg = 0;
-  for (let x = 0; x < 48; x++) {
-    if (x <= x0) { outArr[x] = pts[0][1]; continue; }
-    if (x >= x1) { outArr[x] = pts[pts.length - 1][1]; continue; }
-    while (seg < pts.length - 2 && pts[seg + 1][0] < x) seg++;
-    const a = pts[seg], b = pts[seg + 1];
-    const den = b[0] - a[0];
-    const t = den > 1e-4 ? (x - a[0]) / den : 0;
-    outArr[x] = a[1] + (b[1] - a[1]) * t;
-  }
-  return { x0, x1 };
-}
-
-// Self-calibrating roll-aligned 48×48 Tongue Silhouette & Shape Tracker (<0.25 ms, beard- & lighting-adaptive):
-// Tracks in/out state, exact distal tip position (X/Y), blade width, tip pointiness, and U-roll ("taco tongue") curl.
-function detectTongue(hr, lms, b, allowCalib = true) {
-  const bsTongue = (b && b.tongueOut) ? b.tongueOut : 0;
-  const zero = { out: 0, x: 0, y: 0, width: 1, pointy: 0, curl: 0, tipCurl: 0, ext: 0, tipScreen: null };
-  if (!lms || !lms[13] || !lms[14] || !lms[78] || !lms[308] || !lms[17]) {
-    return bsTongue > 0.08 ? Object.assign({}, zero, { out: bsTongue }) : zero;
-  }
-  const cal = (hr && hr.tongueCalib) ? hr.tongueCalib : { lipY: 120, lipCr: 152, lipCb: 118, chinY: 95, chinCr: 136, chinCb: 124, chinRG: 10, nClosed: 0 };
-  const srcEl = (video.readyState >= 2 && video.videoWidth > 0) ? video : trackCanvas;
-  const tw = srcEl === video ? video.videoWidth : trackCanvas.width;
-  const th = srcEl === video ? video.videoHeight : trackCanvas.height;
-
-  const rLm = lms[78], lLm = lms[308];
-  const dx = (lLm.x - rLm.x) * tw, dy = (lLm.y - rLm.y) * th;
-  const mwPx = Math.hypot(dx, dy);
-  if (mwPx < 8) return zero;
-  const mhPx = Math.hypot((lms[14].x - lms[13].x) * tw, (lms[14].y - lms[13].y) * th);
-  const gapRatio = mhPx / mwPx;
-  const bsJaw = (b && b.jawOpen) ? b.jawOpen : 0;
-  const isClosed = gapRatio < 0.052 && bsJaw < 0.085 && bsTongue < 0.08 && !(hr && hr.tongueActive && gapRatio > 0.032);
-  if (isClosed && !allowCalib && cal.nClosed >= 6) {
-    if (hr) hr.tongueActive = false;
-    return zero;
-  }
-
-  const ux = dx / mwPx, uy = dy / mwPx;
-  let vx = -uy, vy = ux;
-  const cx = 0.5 * (rLm.x + lLm.x) * tw;
-  const cy = 0.5 * (lms[13].y + lms[14].y) * th;
-  if (((lms[17].x * tw - cx) * vx + (lms[17].y * th - cy) * vy) < 0) { vx = -vx; vy = -vy; }
-
-  const roiSpan = mwPx * 1.72;
-  const scale = 48.0 / roiSpan;
-  const mwCrop = mwPx * scale; // ~27.91 px
-  const originX = 24.0, originY = 16.5;
-
-  // Tight sub-rect roll-aligned draw onto 48×48 mouthCanvas (copies only mouth pixels, never full 720p!)
-  const srcRad = Math.ceil(roiSpan * 0.85);
-  const sx = Math.max(0, Math.floor(cx - srcRad));
-  const sy = Math.max(0, Math.floor(cy - srcRad));
-  const sw = Math.max(1, Math.min(tw - sx, srcRad * 2));
-  const sh = Math.max(1, Math.min(th - sy, srcRad * 2));
-  mouthCtx.setTransform(1, 0, 0, 1, 0, 0);
-  mouthCtx.clearRect(0, 0, 48, 48);
-  mouthCtx.translate(originX, originY);
-  mouthCtx.scale(scale, scale);
-  mouthCtx.rotate(-Math.atan2(uy, ux));
-  mouthCtx.translate(-cx, -cy);
-  mouthCtx.drawImage(srcEl, sx, sy, sw, sh, sx, sy, sw, sh);
-  mouthCtx.setTransform(1, 0, 0, 1, 0, 0);
-
-  const data = mouthCtx.getImageData(0, 0, 48, 48).data;
-  const toCrop = lm => {
-    const px = lm.x * tw - cx, py = lm.y * th - cy;
-    return [originX + (px * ux + py * uy) * scale, originY + (px * vx + py * vy) * scale];
-  };
-
-  const inT = sampleLipPolyline(LIP_IN_TOP, lms, toCrop, _yInT, () => originY - mhPx * 0.5 * scale);
-  const inB = sampleLipPolyline(LIP_IN_BOT, lms, toCrop, _yInB, () => originY + mhPx * 0.5 * scale);
-  const outT = sampleLipPolyline(LIP_OUT_TOP, lms, toCrop, _yOutT, x => _yInT[x] - mwCrop * 0.16);
-  const outB = sampleLipPolyline(LIP_OUT_BOT, lms, toCrop, _yOutB, x => {
-    const c17 = toCrop(lms[17]);
-    return Math.max(_yInB[x] + 2.0, c17[1]);
-  });
-
-  // Silent per-person lip & chin/beard YCbCr auto-calibration whenever mouth is closed
-  if (isClosed) {
-    let lY = 0, lCr = 0, lCb = 0, lN = 0;
-    let cY = 0, cCr = 0, cCb = 0, cRG = 0, cN = 0;
-    for (let px = 16; px <= 32; px++) {
-      const ly0 = Math.max(1, Math.floor(_yInB[px]));
-      const ly1 = Math.min(45, Math.ceil(_yOutB[px]));
-      for (let py = ly0; py <= ly1; py++) {
-        const o = (py * 48 + px) * 4;
-        if (data[o + 3] < 200) continue;
-        const r = data[o], g = data[o + 1], bl = data[o + 2];
-        lY += 0.299 * r + 0.587 * g + 0.114 * bl;
-        lCr += 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
-        lCb += 128 - 0.1687 * r - 0.3313 * g + 0.500 * bl;
-        lN++;
-      }
-      const cy0 = Math.min(46, Math.round(_yOutB[px]) + 3);
-      const cy1 = Math.min(47, cy0 + 6);
-      for (let py = cy0; py <= cy1; py++) {
-        const o = (py * 48 + px) * 4;
-        if (data[o + 3] < 200) continue;
-        const r = data[o], g = data[o + 1], bl = data[o + 2];
-        cY += 0.299 * r + 0.587 * g + 0.114 * bl;
-        cCr += 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
-        cCb += 128 - 0.1687 * r - 0.3313 * g + 0.500 * bl;
-        cRG += (r - g);
-        cN++;
-      }
-    }
-    const a = cal.nClosed < 8 ? 0.45 : 0.14;
-    if (lN > 4) {
-      cal.lipY  += (lY / lN - cal.lipY) * a;
-      cal.lipCr += (lCr / lN - cal.lipCr) * a;
-      cal.lipCb += (lCb / lN - cal.lipCb) * a;
-    }
-    if (cN > 4) {
-      cal.chinY  += (cY / cN - cal.chinY) * a;
-      cal.chinCr += (cCr / cN - cal.chinCr) * a;
-      cal.chinCb += (cCb / cN - cal.chinCb) * a;
-      cal.chinRG += (cRG / cN - cal.chinRG) * a;
-    }
-    cal.nClosed++;
-    if (hr) hr.tongueActive = false;
-    return zero;
-  }
-
-  // Live fallback chin/skin baseline from far lower corners if user opened app with mouth already open
-  if (cal.nClosed === 0) {
-    let cY = 0, cCr = 0, cRG = 0, cN = 0;
-    for (let py = 30; py < 46; py += 2) {
-      for (const px of [3, 6, 41, 44]) {
-        const o = (py * 48 + px) * 4;
-        if (data[o + 3] < 200) continue;
-        const r = data[o], g = data[o + 1], bl = data[o + 2];
-        cY += 0.299 * r + 0.587 * g + 0.114 * bl;
-        cCr += 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
-        cRG += (r - g);
-        cN++;
-      }
-    }
-    if (cN > 2) { cal.chinY = cY / cN; cal.chinCr = cCr / cN; cal.chinRG = cRG / cN; }
-  }
-
-  // Pass 1: Classify every pixel into zone (inMouth / lowerLip / upperLip / exterior) & tongue likelihood
-  _tCls.fill(0); _tVis.fill(0);
-  const refY = Math.max(70, cal.lipY);
-  const inMinY = Math.max(54, refY * 0.62);
-  const inSeedY = Math.max(66, refY * 0.72);
-  const inCrThresh = Math.max(143, cal.chinCr + 8);
-  const extCrThresh = Math.max(144, cal.chinCr + 12);
-  const extRGThresh = Math.max(16, cal.chinRG + 10);
-  const xInL = Math.max(1, Math.floor(inT.x0)), xInR = Math.min(46, Math.ceil(inT.x1));
-  const xOutL = Math.max(1, Math.floor(outT.x0)), xOutR = Math.min(46, Math.ceil(outT.x1));
-  const yMidIn = 0.5 * (_yInT[24] + _yInB[24]);
-
-  let inMouthTot = 0, qHead = 0, qTail = 0;
-  let extSeedCount = 0;
-
-  for (let py = 1; py < 47; py++) {
-    const rowOff = py * 48;
-    for (let px = 1; px < 47; px++) {
-      const idx = rowOff + px;
-      const o = idx * 4;
-      if (data[o + 3] < 200) continue;
-      const r = data[o], g = data[o + 1], bl = data[o + 2];
-      const Y = 0.299 * r + 0.587 * g + 0.114 * bl;
-      const Cr = 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
-      const rg = r - g, rb = r - bl;
-      _tLum[idx] = Y;
-
-      const yIT = _yInT[px], yIB = _yInB[px], yOT = _yOutT[px] - 1.5, yOB = _yOutB[px] + 2.0;
-      const inM = (px >= xInL && px <= xInR && py > yIT && py < yIB);
-      const onLo = !inM && (px >= xOutL && px <= xOutR && py >= yIB && py <= yOB);
-      const onUp = !inM && !onLo && (px >= xOutL && px <= xOutR && py >= yOT && py <= yIT);
-      const zone = inM ? 0 : onLo ? 1 : onUp ? 2 : 3;
-      _tZone[idx] = zone;
-
-      if (zone === 0) {
-        inMouthTot++;
-        // Exclude top 20% upper-gum strip from seeding; require bright warm mucosa (never dark cavity or white teeth!)
-        const openH = Math.max(2, yIB - yIT);
-        const notUpperGum = (py - yIT) > openH * 0.20;
-        if (Y > inMinY && Cr > inCrThresh && rg > 14 && rb > 10 && r > g * 1.11) {
-          if (notUpperGum && Y > inSeedY && Cr > inCrThresh + 2) {
-            _tCls[idx] = 2; // strong front-lit in-mouth tongue seed!
-            _tVis[idx] = 1;
-            _tQ[qTail++] = idx;
-          } else {
-            _tCls[idx] = 1; // valid tongue pixel reachable from seed
-          }
-        }
-      } else if (zone === 3) {
-        // Exterior (chin/beard below lower lip, above upper lip, or outside mouth corners): clearly pinker & brighter than chin/beard!
-        if (Y > Math.max(58, refY * 0.52) && Cr > extCrThresh && rg > extRGThresh && rb > 12 && r > g * 1.12) {
-          _tCls[idx] = 3;
-          extSeedCount++;
-        }
-      } else {
-        // On lower or upper lip band: NEVER seed alone, but allow vertical bridging OR brighter/pinker wet tongue covering lip!
-        const isWarmPink = Y > Math.max(56, refY * 0.55) && Cr > Math.max(141, cal.chinCr + 8) && rg > 13 && rb > 9;
-        if (isWarmPink) {
-          const wetTongueOverLip = (Y > cal.lipY * 1.07 && Cr >= cal.lipCr - 3) || (Cr > cal.lipCr + 5 && Y > cal.lipY * 0.85);
-          _tCls[idx] = wetTongueOverLip ? 2 : 1; // 2 = visually distinct wet tongue on lip, 1 = vertical-only bridge
-        }
-      }
-    }
-  }
-
-  // If lips are tightly wrapped around a protruding tongue with a solid exterior tongue cluster (>=10 px)
-  // extending past the outer lip margin, seed from the adjacent lip bridge so tight-lip tongues are caught too!
-  if (extSeedCount >= 10) {
-    for (let py = 2; py < 46; py++) {
-      const rowOff = py * 48;
-      for (let px = 2; px < 46; px++) {
-        const idx = rowOff + px;
-        if (_tVis[idx] || _tCls[idx] < 1) continue;
-        if (_tZone[idx] === 1 || _tZone[idx] === 2) {
-          // Require at least 2 exterior tongue neighbors OR deep exterior extension directly across the lip
-          const nbExt = (_tCls[idx + 48] === 3 ? 1 : 0) + (_tCls[idx - 48] === 3 ? 1 : 0) +
-                        (_tCls[idx + 1] === 3 ? 1 : 0) + (_tCls[idx - 1] === 3 ? 1 : 0);
-          if (nbExt >= 1 && (py + 2 < 47 && _tCls[idx + 96] === 3 || py - 2 > 0 && _tCls[idx - 96] === 3 || nbExt >= 2)) {
-            if (Math.abs(py - _yInB[px]) <= 8 || Math.abs(py - _yInT[px]) <= 8) {
-              _tVis[idx] = 1;
-              _tQ[qTail++] = idx;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Pass 2: Fast 4-connected BFS from mouth opening (plain lip pixels only step vertically so resting red lip never spreads horizontally!)
-  while (qHead < qTail) {
-    const cur = _tQ[qHead++];
-    const cZone = _tZone[cur];
-    const cCls = _tCls[cur];
-    const allowHoriz = (cZone === 0 || cZone === 3 || cCls >= 2);
-    const cx0 = cur % 48, cy0 = (cur - cx0) / 48;
-    // Vertical neighbors (always allowed)
-    if (cy0 > 1) {
-      const nb = cur - 48;
-      if (!_tVis[nb] && _tCls[nb] >= 1) { _tVis[nb] = 1; _tQ[qTail++] = nb; }
-    }
-    if (cy0 < 46) {
-      const nb = cur + 48;
-      if (!_tVis[nb] && _tCls[nb] >= 1) { _tVis[nb] = 1; _tQ[qTail++] = nb; }
-    }
-    // Horizontal neighbors (blocked on plain resting lip pixels so lip cannot expand sideways!)
-    if (allowHoriz) {
-      if (cx0 > 1) {
-        const nb = cur - 1;
-        if (!_tVis[nb] && _tCls[nb] >= 1 && (_tZone[nb] === 0 || _tZone[nb] === 3 || _tCls[nb] >= 2)) {
-          _tVis[nb] = 1; _tQ[qTail++] = nb;
-        }
-      }
-      if (cx0 < 46) {
-        const nb = cur + 1;
-        if (!_tVis[nb] && _tCls[nb] >= 1 && (_tZone[nb] === 0 || _tZone[nb] === 3 || _tCls[nb] >= 2)) {
-          _tVis[nb] = 1; _tQ[qTail++] = nb;
-        }
-      }
-    }
-  }
-
-  // Pass 3: Analyze connected tongue silhouette -> in/out, exact tip (X,Y), width, pointiness, U-roll curl!
-  const blobN = qTail;
-  if (blobN < 6) {
-    if (hr) hr.tongueActive = false;
-    return bsTongue > 0.10 ? Object.assign({}, zero, { out: bsTongue }) : zero;
-  }
-
-  let inCnt = 0, inLumSum = 0, lipBrightCnt = 0, extCnt = 0;
-  let maxExtReach = 0, maxScoreDist = 0;
-  let sumX = 0, sumY = 0;
-
-  for (let i = 0; i < blobN; i++) {
-    const idx = _tQ[i];
-    const px = idx % 48, py = (idx - px) / 48;
-    const z = _tZone[idx];
-    sumX += px; sumY += py;
-    let reach = 0;
-    if (z === 0) {
-      inCnt++; inLumSum += _tLum[idx];
-    } else if (z === 1 || z === 2) {
-      if (_tCls[idx] >= 2) lipBrightCnt++;
-      reach = z === 1 ? Math.max(0, (py - _yInB[px]) / mwCrop) : Math.max(0, (_yInT[px] - py) / mwCrop);
-    } else {
-      extCnt++;
-      const dBot = py > _yOutB[px] ? (py - _yOutB[px]) : 0;
-      const dTop = py < _yOutT[px] ? (_yOutT[px] - py) : 0;
-      const dSide = px < xOutL ? (xOutL - px) : (px > xOutR ? (px - xOutR) : 0);
-      reach = Math.hypot(dSide, Math.max(dBot, dTop)) / mwCrop + 0.14;
-    }
-    if (reach > maxExtReach) maxExtReach = reach;
-    const dist = Math.hypot((px - originX) / mwCrop, (py - yMidIn) / mwCrop) + (z === 3 ? 0.35 : (z === 1 || z === 2 ? 0.10 : 0));
-    if (dist > maxScoreDist) maxScoreDist = dist;
-  }
-
-  const avgInY = inCnt > 0 ? (inLumSum / inCnt) : 0;
-  const brightInFill = inMouthTot > 6 ? (inCnt / inMouthTot) : 0;
-  const openBoost = sstep(0.055, 0.18, gapRatio);
-
-  // Crisp IN vs OUT discrimination:
-  // 1) Exterior tongue past lips -> unambiguous protrusion proportional to reach & area
-  const extScore = extCnt >= 5 ? (clamp01(maxExtReach / 0.56) * 0.90 + clamp01(extCnt / 85) * 0.42) : 0;
-  // 2) Wet tongue covering lower/upper lip connected to bright mouth interior
-  const lipScore = (inCnt >= 8 && lipBrightCnt >= 10) ? clamp01(lipBrightCnt / 52) * 0.58 : 0;
-  // 3) Straight-out tongue filling mouth opening AND catching front room light (rejects dim retracted tongue inside throat!)
-  const litGate = sstep(cal.lipY * 0.74, cal.lipY * 0.92, avgInY);
-  const inScore = sstep(0.26, 0.74, brightInFill) * (0.14 + 0.44 * litGate) * openBoost;
-
-  const rawOut = Math.max(bsTongue, extScore, lipScore, inScore);
-  // Hysteresis prevents in/out flickering at threshold
-  const wasActive = !!(hr && hr.tongueActive);
-  const active = wasActive ? (rawOut > 0.12) : (rawOut > 0.21);
-  if (hr) hr.tongueActive = active;
-  if (!active) return zero;
-  const out = clamp01((rawOut - 0.08) / 0.88) * 1.12;
-
-  // Distal 20% tip frontier -> accurate 1:1 tip pointing left, right, up, straight, or down!
-  const tipThresh = maxScoreDist * 0.78;
-  let tipPx = 0, tipPy = 0, tipW = 0;
-  for (let i = 0; i < blobN; i++) {
-    const idx = _tQ[i];
-    const px = idx % 48, py = (idx - px) / 48;
-    const z = _tZone[idx];
-    const dist = Math.hypot((px - originX) / mwCrop, (py - yMidIn) / mwCrop) + (z === 3 ? 0.35 : (z === 1 || z === 2 ? 0.10 : 0));
-    if (dist >= tipThresh) {
-      const w = (z === 3 ? 2.2 : 1.0);
-      tipPx += px * w; tipPy += py * w; tipW += w;
-    }
-  }
-  tipPx = tipW > 0 ? tipPx / tipW : sumX / blobN;
-  tipPy = tipW > 0 ? tipPy / tipW : sumY / blobN;
-
-  const tipNx = (tipPx - originX) / mwCrop;
-  const tipNy = (tipPy - yMidIn) / mwCrop;
-  const steerX = Math.max(-1.25, Math.min(1.25, tipNx * 2.35));
-  let steerY = 0;
-  if (tipNy < -0.06) steerY = Math.min(1.20, (-tipNy - 0.04) * 2.45);
-  else if (tipNy > 0.22) steerY = -Math.min(1.10, (tipNy - 0.22) * 1.85);
-  const tipCurl = Math.max(-1, Math.min(1, steerY * 0.95));
-
-  // Inverse-transform tracked tip back to normalized video (0..1) for optional HUD debug reticle
-  const txOff = (tipPx - originX) / scale, tyOff = (tipPy - originY) / scale;
-  const tipScreen = {
-    x: (cx + txOff * ux + tyOff * vx) / tw,
-    y: (cy + txOff * uy + tyOff * vy) / th
-  };
-
-  // Shape extraction along principal tongue axis (works in ANY direction: down, straight, left, right, up!)
-  let dirX = tipPx - originX, dirY = tipPy - yMidIn;
-  const dirLen = Math.hypot(dirX, dirY);
-  if (dirLen > 1.5) { dirX /= dirLen; dirY /= dirLen; } else { dirX = 0; dirY = 1; }
-  let minAlong = 1e9, maxAlong = -1e9;
-  for (let i = 0; i < blobN; i++) {
-    const idx = _tQ[i];
-    const px = idx % 48, py = (idx - px) / 48;
-    const al = (px - originX) * dirX + (py - yMidIn) * dirY;
-    if (al < minAlong) minAlong = al;
-    if (al > maxAlong) maxAlong = al;
-  }
-  const spanAlong = Math.max(3.0, maxAlong - minAlong);
-  for (let s = 0; s < 8; s++) { _slMin[s] = 1e9; _slMax[s] = -1e9; }
-  for (let i = 0; i < blobN; i++) {
-    const idx = _tQ[i];
-    const px = idx % 48, py = (idx - px) / 48;
-    const al = (px - originX) * dirX + (py - yMidIn) * dirY;
-    const ac = -(px - originX) * dirY + (py - yMidIn) * dirX;
-    const bi = Math.max(0, Math.min(7, Math.floor(((al - minAlong) / spanAlong) * 7.99)));
-    if (ac < _slMin[bi]) _slMin[bi] = ac;
-    if (ac > _slMax[bi]) _slMax[bi] = ac;
-  }
-  let baseW = 0, baseN = 0, tipWSum = 0, tipWN = 0;
-  for (let s = 2; s <= 4; s++) if (_slMax[s] > _slMin[s]) { baseW += (_slMax[s] - _slMin[s]) / mwCrop; baseN++; }
-  for (let s = 5; s <= 7; s++) if (_slMax[s] > _slMin[s]) { tipWSum += (_slMax[s] - _slMin[s]) / mwCrop; tipWN++; }
-  const wBase = baseN ? baseW / baseN : 0.42;
-  const wTip = tipWN ? tipWSum / tipWN : wBase;
-  const width = Math.max(0.48, Math.min(1.36, wBase / 0.42));
-  const taper = wBase > 0.08 ? (wTip / wBase) : 1.0;
-  const pointy = clamp01(sstep(0.84, 0.44, taper) * 0.65 + sstep(0.36, 0.16, wTip) * 0.62);
-
-  // U-roll ("taco tongue") detector: measures shadowed vertical central channel flanked by bright curled rims
-  let cLum = 0, cLumN = 0, rLum = 0, rLumN = 0;
-  for (let i = 0; i < blobN; i++) {
-    const idx = _tQ[i];
-    const px = idx % 48, py = (idx - px) / 48;
-    const al = (px - originX) * dirX + (py - yMidIn) * dirY;
-    const bi = Math.max(0, Math.min(7, Math.floor(((al - minAlong) / spanAlong) * 7.99)));
-    if (bi < 2 || bi > 6) continue;
-    const swSlice = _slMax[bi] - _slMin[bi];
-    if (swSlice < 4.5) continue;
-    const ac = -(px - originX) * dirY + (py - yMidIn) * dirX;
-    const midAc = 0.5 * (_slMin[bi] + _slMax[bi]);
-    const rel = Math.abs(ac - midAc) / (swSlice * 0.5);
-    if (rel < 0.34) { cLum += _tLum[idx]; cLumN++; }
-    else if (rel > 0.56) { rLum += _tLum[idx]; rLumN++; }
-  }
-  const rimDiff = (cLumN >= 3 && rLumN >= 4) ? ((rLum / rLumN) - (cLum / cLumN)) : 0;
-  const curl = clamp01(sstep(8, 25, rimDiff) * sstep(1.12, 0.72, width));
-
-  return { out, x: steerX, y: steerY, width, pointy, curl, tipCurl, ext: extScore, tipScreen };
-}
-
-function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr = null, tongueData = null) {
+function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr = null) {
   tmpM.fromArray(matrixData);
   const e = tmpM.elements;                               // accept either memory layout
   if (Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14]) < 1e-6 && Math.abs(e[3]) + Math.abs(e[7]) + Math.abs(e[11]) > 1e-3) tmpM.transpose();
@@ -2992,30 +2437,10 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
     META.jawPivot[2] + hr.jawAng * 0.68 + jFwd * 0.50
   );
   hr.jawPivot.rotation.set(hr.jawAng, jLat * 0.045, 0);
-
-  // Smooth live tongue protrusion, tip direction & real-time shape (width, pointiness, U-roll curl)
-  // Allow exterior protruding tongues even when lips are barely parted around a pointed tongue!
-  const jawClear = Math.max(sstep(0.02, 0.08, hr.jawAng), sstep(0.26, 0.48, (tongueData && tongueData.ext) || 0));
-  const tOutTarget = tongueData ? Math.min(1.20, tongueData.out * (0.70 + 0.30 * sc)) * jawClear : 0;
-  const tXTarget = tongueData ? (tongueData.x || 0) : 0;
-  const tYTarget = tongueData ? (tongueData.y || 0) : 0;
-  const tWTarget = tongueData && tongueData.width != null ? tongueData.width : 1.0;
-  const tPTarget = tongueData ? (tongueData.pointy || 0) : 0;
-  const tCTarget = tongueData ? (tongueData.curl || 0) : 0;
-  const tTCTarget = tongueData ? (tongueData.tipCurl || 0) : 0;
-  const tAlpha = snapNow ? 1.0 : (tOutTarget > hr.tongueOut ? 0.62 : 0.42);
-  hr.tongueOut += (tOutTarget - hr.tongueOut) * tAlpha;
-  hr.tongueX += (tXTarget - hr.tongueX) * (snapNow ? 1.0 : 0.56);
-  hr.tongueY += (tYTarget - hr.tongueY) * (snapNow ? 1.0 : 0.56);
-  hr.tongueWidth += (tWTarget - hr.tongueWidth) * (snapNow ? 1.0 : 0.42);
-  hr.tonguePointy += (tPTarget - hr.tonguePointy) * (snapNow ? 1.0 : 0.42);
-  hr.tongueCurl += (tCTarget - hr.tongueCurl) * (snapNow ? 1.0 : 0.38);
-  hr.tongueTipCurl += (tTCTarget - hr.tongueTipCurl) * (snapNow ? 1.0 : 0.48);
-  hr.tongueTipScreen = (tongueData && hr.tongueOut > 0.12) ? (tongueData.tipScreen || null) : null;
 }
 
 const clipState = { on: 0, x: 1, y: 0, w: 0 };
-const XRAY_GAIN = { outline: 0.55, muscles: 0.55, tongue: 0.72, cerebrum: 0.36, hindbrain: 0.6, eyes: 0.9 };
+const XRAY_GAIN = { outline: 0.55, muscles: 0.55, cerebrum: 0.36, hindbrain: 0.6, eyes: 0.9 };
 function applyHeadLayers(hr) {
   const reveal = S.reveal;
   let clipOn = 0, cx = 1, cy = 0, cz = 0, cw = 0;
@@ -3060,14 +2485,10 @@ function applyHeadLayers(hr) {
       if (hr.eyeLPivot) u.uEyeLPos.value.copy(hr.eyeLPivot.position);
       if (hr.eyeRPivot) u.uEyeRPos.value.copy(hr.eyeRPivot.position);
     }
-    if (k === "tongue") {
-      u.uTongue.value.set(hr.tongueOut, hr.tongueX, hr.tongueY, hr.jawAng);
-      u.uTongueShape.value.set(hr.tongueWidth, hr.tonguePointy, hr.tongueCurl, hr.tongueTipCurl);
-    }
     // x-ray light adds up, so layers with many overlapping surfaces get a lower share
     u.uGain.value = (S.style === "solid" && k !== "outline") ? Math.min(1.25, 0.6 + 0.4 * S.bright) : S.bright * (XRAY_GAIN[k] || 1) * (layer === "outline" ? 1 : share);
     u.uOpacity.value = layer === "veil" ? 1 - S.real : 1;
-    if (k === "jaw" || k === "tongue") u.uToHead.value.copy(hr.jawM); else u.uToHead.value.identity();
+    if (k === "jaw") u.uToHead.value.copy(hr.jawM); else u.uToHead.value.identity();
   }
 }
 function applyLayers() {
@@ -3374,17 +2795,6 @@ function collectHeadLabels(hr, lens, mirrored = true) {
     }
     if (best) out.push(best);
   }
-  if (S.muscles && hr.tongueOut > 0.22) {
-    lp.set(hr.tongueX * 1.45 * hr.tongueOut, -4.75 + hr.tongueY * 0.9 * hr.tongueOut, 3.6 + 3.5 * hr.tongueOut);
-    lp.applyMatrix4(hr.jawM);
-    if (!clipState.on || clipState.x * lp.x + clipState.y * lp.y >= clipState.w) {
-      lp.applyMatrix4(M);
-      const s = toScreen(lp, mirrored, hr.cam);
-      if (!lens || Math.hypot(s.x - lens.x, s.y - lens.y) <= lens.r) {
-        out.push({ text: "Tongue (genioglossus)", color: LABEL_COLOR.muscles, ax: s.x, ay: s.y, facing: 1 });
-      }
-    }
-  }
   return out;
 }
 function layoutLabels(g, items, cx, halfWidth, key, splitX) {
@@ -3497,14 +2907,6 @@ function drawHud(g, lensRaw, faceLmsList, hands, mirrored) {
         for (const p of fl) if (p) g.fillRect(px(p) - 1, p.y * H - 1, 2, 2);
       });
     }
-    for (const hr of headRigs) {
-      if (hr.found && hr.tongueTipScreen) {
-        const tx = px(hr.tongueTipScreen), ty = hr.tongueTipScreen.y * H;
-        g.strokeStyle = "#ff5e8a"; g.fillStyle = "#ff5e8a"; g.lineWidth = 2;
-        g.beginPath(); g.arc(tx, ty, 6, 0, 6.3); g.stroke();
-        g.beginPath(); g.arc(tx, ty, 2.2, 0, 6.3); g.fill();
-      }
-    }
     g.strokeStyle = "rgba(255,183,3,.9)"; g.fillStyle = "#ffb703"; g.lineWidth = 1.5;
     for (const lms of hands) {
       for (const c of [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]]) {
@@ -3520,6 +2922,7 @@ let pointer = null, frames = 0, fps = 0, fpsAt = 0, dataAt = 0;
 stage.addEventListener("pointermove", e => {
   const r = stage.getBoundingClientRect();
   pointer = { x: (e.clientX - r.left) * (W / Math.max(1, r.width)), y: (e.clientY - r.top) * (H / Math.max(1, r.height)) };
+  if (S.reveal === "lens") needRedraw = true;
 });
 stage.addEventListener("pointerleave", () => { pointer = null; });
 
@@ -3642,8 +3045,9 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
     const rad = (0.07 + 0.38 * S.cut) * W;
     let cx, cy;                                              // in the canvas's own (unmirrored) pixel space
     const firstFace = faceLmsList && faceLmsList[0];
+    const mirrored = !(IS_MOBILE && mobileFacing === "environment");
     if (hands[0]) { cx = hands[0][8].x * W; cy = hands[0][8].y * H; }
-    else if (pointer) { cx = W - pointer.x; cy = pointer.y; }
+    else if (pointer) { cx = mirrored ? (W - pointer.x) : pointer.x; cy = pointer.y; }
     else if (firstFace && firstFace[1]) { cx = firstFace[1].x * W; cy = firstFace[1].y * H; }
     else { cx = W / 2; cy = H / 2; }
     mask = "radial-gradient(circle " + rad.toFixed(1) + "px at " + cx.toFixed(1) + "px " + cy.toFixed(1) + "px, #000 " + (98 - 78 * S.feather).toFixed(0) + "%, transparent 100%)";
@@ -3668,7 +3072,7 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
   const needHud = !!(lensRaw || S.labels || S.showdata);
   if (needHud) {
     hudCtx.clearRect(0, 0, W, H);
-    drawHud(hudCtx, lensRaw, faceLmsList, hands, true);
+    drawHud(hudCtx, lensRaw, faceLmsList, hands, !(IS_MOBILE && mobileFacing === "environment"));
     hudDirty = true;
   } else if (hudDirty) {
     hudCtx.clearRect(0, 0, W, H);
@@ -3685,12 +3089,9 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
         tmpEuler.setFromQuaternion(hr.quat, "YXZ");
         const deg = r => (r * 57.2958).toFixed(0) + "°";
         const ex = hr.expr;
-        const tShape = hr.tongueCurl > 0.38 ? " · curled" : hr.tonguePointy > 0.48 ? " · pointed" : hr.tongueWidth > 1.12 ? " · wide" : "";
-        const tDir = (Math.abs(hr.tongueX) > 0.22 ? (hr.tongueX > 0 ? " L" : " R") : "") + (hr.tongueY > 0.22 ? " ↑" : hr.tongueY < -0.22 ? " ↓" : "");
         rows.push([tag + "face", "tracked · " + (-hr.pos.z).toFixed(0) + " cm · " + deg(tmpEuler.y) + "/" + deg(tmpEuler.x) + "/" + deg(tmpEuler.z)],
                   [tag + "jaw / smile", ex.jawOpen.toFixed(2) + " / " + ((ex.smileL + ex.smileR) * 0.5).toFixed(2) + " (teeth " + ex.teethShow.toFixed(2) + ")"],
                   [tag + "eyes / brows", ((ex.eyeWideL + ex.eyeWideR) * 0.5).toFixed(2) + " / " + Math.max(ex.browInnerUp, ex.browOutUpL, ex.browOutUpR).toFixed(2)],
-                  [tag + "tongue", hr.tongueOut > 0.08 ? ("out " + hr.tongueOut.toFixed(2) + tDir + tShape) : ("in" + (hr.tongueCalib.nClosed > 0 ? " (cal)" : ""))],
                   [tag + "auto-fit", Math.round(hr.fitSX * 100) + "% × " + Math.round(hr.fitSY * 100) + "%"]);
       });
     } else rows.push(["face", "not found"]);
@@ -3955,30 +3356,39 @@ async function refreshCameras(activeDeviceId) {
   return devs;
 }
 
-async function openCameraStream(preferredDeviceId) {
+async function openCameraStream(preferredDeviceId, facingOverride) {
   const out = parseOutRes();
+  const reqW = IS_MOBILE ? Math.min(out.w, 640) : out.w;
+  const reqH = IS_MOBILE ? Math.min(out.h, 480) : out.h;
+  const reqFps = IS_MOBILE ? 30 : 60;
+  if (facingOverride) mobileFacing = facingOverride;
   if (activeStream) {
     for (const tr of activeStream.getTracks()) tr.stop();
     activeStream = null;
   }
+  const wCon = IS_MOBILE ? { ideal: reqW, max: 960 } : { ideal: reqW };
+  const hCon = IS_MOBILE ? { ideal: reqH, max: 960 } : { ideal: reqH };
   const constraints = {
-    video: preferredDeviceId
-      ? { deviceId: { exact: preferredDeviceId }, width: { ideal: out.w }, height: { ideal: out.h }, frameRate: { ideal: 60 } }
-      : { facingMode: "user", width: { ideal: out.w }, height: { ideal: out.h }, frameRate: { ideal: 60 } },
+    video: (preferredDeviceId && !facingOverride)
+      ? { deviceId: { exact: preferredDeviceId }, width: wCon, height: hCon, frameRate: { ideal: reqFps } }
+      : { facingMode: mobileFacing, width: wCon, height: hCon, frameRate: { ideal: reqFps } },
     audio: false
   };
   let stream = await navigator.mediaDevices.getUserMedia(constraints);
   let track = stream.getVideoTracks()[0];
   let devId = track && track.getSettings ? track.getSettings().deviceId : "";
+  const actualFacing = track && track.getSettings ? track.getSettings().facingMode : "";
+  if (actualFacing === "environment" || actualFacing === "user") mobileFacing = actualFacing;
+  stage.classList.toggle("rear-cam", IS_MOBILE && mobileFacing === "environment");
   let devs = await refreshCameras(devId);
 
   // If no explicit camera was requested and the browser grabbed a virtual camera, auto-switch to the first physical webcam.
-  if (!preferredDeviceId && track && VIRTUAL_CAM_RE.test(track.label || "")) {
+  if (!preferredDeviceId && !facingOverride && track && VIRTUAL_CAM_RE.test(track.label || "")) {
     const phys = devs.find(d => d.deviceId && !VIRTUAL_CAM_RE.test(d.label || ""));
     if (phys) {
       for (const tr of stream.getTracks()) tr.stop();
       stream = await navigator.mediaDevices.getUserMedia({
-        video: { deviceId: { exact: phys.deviceId }, width: { ideal: out.w }, height: { ideal: out.h }, frameRate: { ideal: 60 } },
+        video: { deviceId: { exact: phys.deviceId }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: reqFps } },
         audio: false
       });
       track = stream.getVideoTracks()[0];
@@ -3993,6 +3403,19 @@ async function openCameraStream(preferredDeviceId) {
   if (devId) { S.camId = devId; save(); $("camSelect").value = devId; }
   resize();
 }
+
+$("camFlipBtn").onclick = async () => {
+  if (!cameraRunning) return;
+  const next = mobileFacing === "user" ? "environment" : "user";
+  try {
+    setStatus("Switching camera…");
+    await openCameraStream("", next);
+    resetHeadSnaps();
+    setStatus("Camera flipped.", "ok");
+  } catch (err) {
+    setStatus("Could not flip camera: " + (err.message || err), "bad");
+  }
+};
 
 $("camSelect").onchange = async e => {
   const id = e.target.value;
@@ -4013,16 +3436,27 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
 }
 
 // ------------------------------ start-up ------------------------------
-let faceTracker = null, handTracker = null, faceDetector = null;
+let faceTracker = null, handTracker = null, faceDetector = null, mpVision = null, mpFiles = null, loadingFaceDet = false;
 let faceDelegate = "GPU", handDelegate = "GPU", detDelegate = "GPU", camFps = 0, avgTrackMs = 0;
+async function ensureFaceDetector() {
+  if (faceDetector || loadingFaceDet || !mpVision || !mpFiles) return;
+  loadingFaceDet = true;
+  try {
+    const mkDet = d => mpVision.FaceDetector.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: FACE_DET_MODEL, delegate: d },
+      runningMode: "VIDEO", minDetectionConfidence: 0.55 });
+    try { faceDetector = await mkDet("GPU"); detDelegate = "GPU"; }
+    catch (e) { faceDetector = await mkDet("CPU"); detDelegate = "CPU"; }
+  } catch (e) { faceDetector = null; }
+  loadingFaceDet = false;
+}
 async function loadTrackers() {
-  const vision = await import(MP + "/vision_bundle.mjs");
-  const files = await vision.FilesetResolver.forVisionTasks(MP + "/wasm");
+  mpVision = await import(MP + "/vision_bundle.mjs");
+  mpFiles = await mpVision.FilesetResolver.forVisionTasks(MP + "/wasm");
   activeMaxFaces = S.peopleMode === "2" ? MAX_HEADS : 1;
   activeMaxHands = activeMaxFaces > 1 ? MAX_HANDS : 2;
-  const mkFace = d => vision.FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: FACE_MODEL, delegate: d },
+  const mkFace = d => mpVision.FaceLandmarker.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: FACE_MODEL, delegate: d },
     runningMode: "VIDEO", numFaces: activeMaxFaces, outputFacialTransformationMatrixes: true, outputFaceBlendshapes: true });
-  const mkHand = d => vision.HandLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: HAND_MODEL, delegate: d },
+  const mkHand = d => mpVision.HandLandmarker.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: HAND_MODEL, delegate: d },
     runningMode: "VIDEO", numHands: activeMaxHands });
   try { faceTracker = await mkFace("GPU"); faceDelegate = "GPU"; }
   catch (e) { faceTracker = await mkFace("CPU"); faceDelegate = "CPU"; }
@@ -4030,27 +3464,22 @@ async function loadTrackers() {
     try { handTracker = await mkHand("GPU"); handDelegate = "GPU"; }
     catch (e) { handTracker = await mkHand("CPU"); handDelegate = "CPU"; }
   } catch (e) { handTracker = null; }                      // the head view still works without hand tracking
-  // Ultra-lightweight 224 KB BlazeFace detector used at ~0.8 Hz in Auto mode to detect when a 2nd person enters the frame
-  try {
-    const mkDet = d => vision.FaceDetector.createFromOptions(files, { baseOptions: { modelAssetPath: FACE_DET_MODEL, delegate: d },
-      runningMode: "VIDEO", minDetectionConfidence: 0.55 });
-    try { faceDetector = await mkDet("GPU"); detDelegate = "GPU"; }
-    catch (e) { faceDetector = await mkDet("CPU"); detDelegate = "CPU"; }
-  } catch (e) { faceDetector = null; }
+  // On desktop (or when Auto mode is active), load tiny 224 KB BlazeFace detector for automatic 1P -> 2P detection
+  if (!IS_MOBILE || (S.peopleMode || "auto") === "auto") await ensureFaceDetector();
   syncUI();
 }
 
 function liveLoop() {
   let lastVideoTime = -1, lastTrackTs = 0, said = "";
   let camFrames = 0, camFpsAt = performance.now();
-  let lastHandSeenAt = 0, handTick = 0, tongueTick = 0;
+  let lastHandSeenAt = 0, handTick = 0;
   let lastAutoProbeAt = 0, lastTwoFaceAt = 0;
   let lastFaceLmsList = [], cachedHands = [], cachedSides = [];
   const say = (t, c) => { if (said !== t) { said = t; setStatus(t, c); } };
 
   // Runs MediaPipe strictly once per NEW camera frame (zero-copy GPU <video> input, 1P ROI fast path + Auto 2P detection)
   function trackVideoFrame(now) {
-    if (video.readyState < 2 || video.currentTime === lastVideoTime || settingTrackerCap) return;
+    if (video.readyState < 2 || video.currentTime === lastVideoTime || settingTrackerCap) return false;
     lastVideoTime = video.currentTime;
     camFrames++;
     if (now - camFpsAt >= 1000) {
@@ -4082,7 +3511,6 @@ function liveLoop() {
       const allowedRigs = headRigs.slice(0, maxFaces);
       const matched = matchFacesToRigs(dets, allowedRigs);
       const seenRigs = new Set();
-      tongueTick++;
       for (const m of matched) {
         const { lms, mat, bs } = m.det;
         let jaw = 0, gazeX = 0, gazeY = 0, rawExpr = null, bMap = null;
@@ -4094,9 +3522,7 @@ function liveLoop() {
           gazeY = ((bMap.eyeLookUpLeft || 0) + (bMap.eyeLookUpRight || 0) - (bMap.eyeLookDownLeft || 0) - (bMap.eyeLookDownRight || 0)) * 0.65;
           rawExpr = extractExpressions(bMap, lms);
         }
-        // Run full-rate 48×48 tongue silhouette & shape tracking on every open-mouth frame (closed-mouth calibrates every 4th frame)
-        const tongueData = S.muscles ? detectTongue(m.rig, lms, bMap, (tongueTick & 3) === 0) : null;
-        updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr, tongueData);
+        updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr);
         seenRigs.add(m.rig);
         faceLmsList.push(lms);
       }
@@ -4133,11 +3559,13 @@ function liveLoop() {
         }
       }
 
-      // Staggered HandLandmarker: every 2nd camera frame while hands active, every 6th (~5 Hz) while idle
+      // Staggered HandLandmarker: desktop every 2nd/6th cam frame; mobile every 4th/14th cam frame to prevent mobile GPU stalls!
       if (handTracker && (S.hands || S.reveal === "lens" || S.showdata)) {
         handTick++;
         const handActive = (now - lastHandSeenAt) < 1200;
-        const runHand = handActive ? (handTick % 2 === 0) : (handTick % 6 === 0);
+        const activeDiv = IS_MOBILE ? 4 : 2;
+        const idleDiv = IS_MOBILE ? 14 : 6;
+        const runHand = handActive ? (handTick % activeDiv === 0) : (handTick % idleDiv === 0);
         if (runHand) {
           const hr = handTracker.detectForVideo(handSrc, ts);
           cachedHands = (hr.landmarks || []).slice(0, maxHands);
@@ -4150,7 +3578,7 @@ function liveLoop() {
       } else {
         cachedHands = []; cachedSides = []; hands = []; sides = [];
       }
-    } catch (e) { say("The tracker hit an error: " + e.message, "bad"); return; }
+    } catch (e) { say("The tracker hit an error: " + e.message, "bad"); return false; }
 
     const trkMs = performance.now() - t0;
     avgTrackMs = avgTrackMs ? (avgTrackMs * 0.85 + trkMs * 0.15) : trkMs;
@@ -4161,12 +3589,18 @@ function liveLoop() {
       : headCount === 1 ? "Tracking your head." + handMsg
       : hands.length ? "Hand found. Face the camera to see inside your head."
       : "No face found. Face the camera, with light on your face.", headCount || hands.length ? "ok" : "bad");
+    return true;
   }
 
   function step() {
     const now = performance.now();
-    trackVideoFrame(now);
-    renderFrame(now, lastFaceLmsList, cachedHands, cachedSides, now);
+    const gotFrame = trackVideoFrame(now);
+    // Desktop: uncapped 60-144 FPS render loop.
+    // Mobile: render strictly on new camera frames (or UI edits) instead of spinning 120 Hz on duplicate frames and stalling the phone GPU!
+    if (!IS_MOBILE || gotFrame || needRedraw) {
+      needRedraw = false;
+      renderFrame(now, lastFaceLmsList, cachedHands, cachedSides, now);
+    }
   }
   liveStepFn = step;
   // Uncapped native display refresh (60-144 FPS) WebGL render loop, decoupled from 30 fps webcam arrival!
@@ -4211,14 +3645,7 @@ function demoLoop() {
       browInnerUp: demoWide * 0.8, browOutUpL: demoWide * 0.8, browOutUpR: demoWide * 0.8,
       browDownL: demoSquint * 0.7, browDownR: demoSquint * 0.7, teethShow: demoTeeth
     };
-    const demoTongue = Math.max(0, Math.sin(t * 1.1 + phase - 0.35)) * (demoJaw > 0.22 ? 0.92 : 0);
-    const demoCurl = Math.max(0, Math.sin(t * 0.6 + phase)) * 0.7;
-    const demoPointy = Math.max(0, -Math.sin(t * 0.6 + phase)) * 0.8;
-    updateHead(hr, m.elements, lms, demoJaw, 0.55 * Math.sin(t * 0.9 + phase), 0.25 * Math.cos(t * 0.7 + phase), demoExpr, {
-      out: demoTongue, x: 0.55 * Math.sin(t * 1.8 + phase), y: 0.35 * Math.cos(t * 1.3 + phase),
-      width: 1.0 - 0.35 * demoPointy + 0.15 * (1 - demoCurl), pointy: demoPointy, curl: demoCurl,
-      tipCurl: 0.35 * Math.cos(t * 1.3 + phase), ext: demoTongue
-    });
+    updateHead(hr, m.elements, lms, demoJaw, 0.55 * Math.sin(t * 0.9 + phase), 0.25 * Math.cos(t * 0.7 + phase), demoExpr);
     return lms;
   }
   function step() {
@@ -4263,16 +3690,18 @@ $("start").onclick = async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
       throw new Error("this browser will not give this page a camera. Try Chrome or Edge.");
     setStatus("Asking for the camera…");
-    let pref = S.camId || "";
-    try {
-      const preDevs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
-      if (pref && !preDevs.some(d => d.deviceId === pref)) pref = "";
-      if (!pref) {
-        const phys = preDevs.find(d => d.label && !VIRTUAL_CAM_RE.test(d.label));
-        if (phys) pref = phys.deviceId;
-      }
-    } catch (e) {}
-    await openCameraStream(pref);
+    let pref = IS_MOBILE ? "" : (S.camId || "");
+    if (!IS_MOBILE) {
+      try {
+        const preDevs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+        if (pref && !preDevs.some(d => d.deviceId === pref)) pref = "";
+        if (!pref) {
+          const phys = preDevs.find(d => d.label && !VIRTUAL_CAM_RE.test(d.label));
+          if (phys) pref = phys.deviceId;
+        }
+      } catch (e) {}
+    }
+    await openCameraStream(pref, IS_MOBILE ? "user" : "");
     cameraRunning = true;
     $("intro").hidden = true;
     $("pipBtn").disabled = false;

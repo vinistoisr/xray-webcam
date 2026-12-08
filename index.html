@@ -519,6 +519,7 @@ const URL_PARAMS = new URLSearchParams(location.search);
 const DEMO = location.hash === "#demo" || URL_PARAMS.has("demo");   // built-in test scene, no camera needed
 const CLEAN = URL_PARAMS.get("clean") === "1";
 const DRYRUN = URL_PARAMS.get("dryrun") === "1";
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
 const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
                   (navigator.maxTouchPoints > 1 && Math.min(screen.width, screen.height) <= 900);
 const isMobileLayout = () => window.innerWidth <= 860;
@@ -627,10 +628,10 @@ function syncUI() {
 function resetHeadSnaps() {
   for (const hr of headRigs) { hr.needSnap = true; hr.autoAsp = 1; }
 }
-let activeMaxFaces = 1, activeMaxHands = IS_MOBILE ? 1 : 2, settingTrackerCap = false;
+let activeMaxFaces = 1, activeMaxHands = 2, settingTrackerCap = false;
 async function setTrackerCapacity(nFaces) {
   const targetFaces = nFaces > 1 ? MAX_HEADS : 1;
-  const targetHands = nFaces > 1 ? MAX_HANDS : (IS_MOBILE ? 1 : 2);
+  const targetHands = nFaces > 1 ? MAX_HANDS : 2;
   if (targetFaces === activeMaxFaces && targetHands === activeMaxHands) return;
   if (settingTrackerCap) return;
   settingTrackerCap = true;
@@ -640,8 +641,13 @@ async function setTrackerCapacity(nFaces) {
     headRigs[1].found = false;
     if (headRigs[1].group) headRigs[1].group.visible = false;
   }
-  try { if (faceTracker && faceTracker.setOptions) await faceTracker.setOptions({ numFaces: targetFaces }); } catch (e) {}
-  try { if (handTracker && handTracker.setOptions) await handTracker.setOptions({ numHands: targetHands }); } catch (e) {}
+  if (useWorkers) {
+    if (faceWorker) faceWorker.postMessage({ type: "setNum", num: targetFaces });
+    if (handWorker) handWorker.postMessage({ type: "setNum", num: targetHands });
+  } else {
+    try { if (faceTracker && faceTracker.setOptions) await faceTracker.setOptions({ numFaces: targetFaces }); } catch (e) {}
+    try { if (handTracker && handTracker.setOptions) await handTracker.setOptions({ numHands: targetHands }); } catch (e) {}
+  }
   settingTrackerCap = false;
   syncUI();
 }
@@ -651,7 +657,8 @@ function applyPeopleMode() {
   else if (pm === "1") setTrackerCapacity(1);
   else {
     setTrackerCapacity(1); // Auto starts at blazing-fast 1P and upgrades seamlessly when 2nd person appears
-    if (!faceDetector) ensureFaceDetector();
+    if (useWorkers) { if (faceWorker) faceWorker.postMessage({ type: "enableDet" }); }
+    else if (!faceDetector) ensureFaceDetector();
   }
 }
 for (const k of LAYERS) $("L_" + k).onchange = e => { S[k] = e.target.checked; save(); syncUI(); };
@@ -2045,10 +2052,16 @@ function createHeadState(id) {
   return {
     id, found: false, lostAt: 0, needSnap: true,
     pos: null, quat: null, scl: null,
+    tPos: null, tQuat: null, tScl: null,
     fitS: 1, fitSX: 1, fitSY: 1, autoAsp: 1, fitX: 0, fitY: 0,
-    jaw: 0, jawAng: 0, eyeScale: 1, gazeX: 0, gazeY: 0,
+    tFitSX: 1, tFitSY: 1, tFitX: 0, tFitY: 0,
+    jaw: 0, jawAng: 0, jawLat: 0, jawFwd: 0,
+    tJawAng: 0, tJawLat: 0, tJawFwd: 0,
+    eyeScale: 1, gazeX: 0, gazeY: 0,
+    tEyeScale: 1, tGazeX: 0, tGazeY: 0, tEyeL: null, tEyeR: null,
     lms: null, cx: 0.5, cy: 0.5,
-    expr: makeExprState(), featOff: null,
+    expr: makeExprState(), tExpr: makeExprState(),
+    featOff: null, tFeatOff: null,
     scene: null, cam: null, group: null, jawPivot: null,
     eyeLPivot: null, eyeRPivot: null, meshes: {}, jawM: null
   };
@@ -2120,8 +2133,12 @@ function initMath() {
   fitM = new THREE.Matrix4(); corr = new THREE.Matrix4();
   for (const hr of headRigs) {
     hr.pos = new THREE.Vector3(); hr.quat = new THREE.Quaternion(); hr.scl = new THREE.Vector3(1, 1, 1);
+    hr.tPos = new THREE.Vector3(); hr.tQuat = new THREE.Quaternion(); hr.tScl = new THREE.Vector3(1, 1, 1);
+    hr.tEyeL = new THREE.Vector3(3.023, 2.318, 2.115);
+    hr.tEyeR = new THREE.Vector3(-3.138, 2.419, 2.166);
     hr.jawM = new THREE.Matrix4();
     hr.featOff = Array.from({ length: 8 }, () => new THREE.Vector3());
+    hr.tFeatOff = Array.from({ length: 8 }, () => new THREE.Vector3());
   }
 }
 // Dense 20-landmark calibrated anatomical anchors (eyes, rims, brows, nose, cheekbones, forehead, lips, chin)
@@ -2241,36 +2258,87 @@ function matchHandsToRigs(hands, sides, rigs) {
   return assigned;
 }
 
+function applyHeadTransforms(hr) {
+  corr.set(hr.fitSX, 0, 0, hr.fitX,  0, hr.fitSY, 0, hr.fitY,  0, 0, 1, 0,  0, 0, 0, 1);
+  hr.cam.projectionMatrix.copy(baseProj).premultiply(corr);
+  hr.cam.projectionMatrixInverse.copy(hr.cam.projectionMatrix).invert();
+  tmpM.compose(hr.pos, hr.quat, hr.scl);
+  fitM.makeScale(S.fs * S.fw, S.fs * S.fh, S.fs * S.fd).setPosition(-S.fx, S.fy, S.fz);
+  hr.group.matrix.copy(tmpM).multiply(fitM);
+  hr.group.matrixWorldNeedsUpdate = true;
+  hr.group.visible = true;
+  if (hr.eyeLPivot && hr.eyeRPivot) {
+    hr.eyeLPivot.scale.setScalar(hr.eyeScale);
+    hr.eyeRPivot.scale.setScalar(hr.eyeScale);
+    const ry = Math.max(-1, Math.min(1, hr.gazeX)) * 0.42;
+    const rx = Math.max(-1, Math.min(1, -hr.gazeY)) * 0.30;
+    hr.eyeLPivot.rotation.set(rx, ry, 0);
+    hr.eyeRPivot.rotation.set(rx, ry, 0);
+  }
+  hr.jawPivot.position.set(
+    META.jawPivot[0] + Math.max(-0.40, Math.min(0.40, hr.jawLat * 0.45)),
+    META.jawPivot[1] - hr.jawAng * 0.36,
+    META.jawPivot[2] + hr.jawAng * 0.68 + hr.jawFwd * 0.50
+  );
+  hr.jawPivot.rotation.set(hr.jawAng, hr.jawLat * 0.045, 0);
+}
+
+// Frame-rate-independent 60-144 FPS smooth interpolation between parallel worker tracking updates (~0.05 ms!)
+function stepHeadSmooth(hr, dtSec) {
+  if (!hr.found || !hr.group) return;
+  const dt = Math.min(0.05, Math.max(0.004, dtSec));
+  const move = hr.pos.distanceTo(hr.tPos);
+  // Keep pose & camera auto-fit projection locked with identical alpha so the 3D skull never swims!
+  const aPose = 1 - Math.exp(-dt * (move > 1.8 ? 44 : 30));
+  const aFast = 1 - Math.exp(-dt * 34);
+  const aExpr = 1 - Math.exp(-dt * 24);
+  hr.pos.lerp(hr.tPos, aPose);
+  hr.quat.slerp(hr.tQuat, aPose);
+  hr.scl.lerp(hr.tScl, aExpr);
+  hr.fitSX += (hr.tFitSX - hr.fitSX) * aPose;
+  hr.fitSY += (hr.tFitSY - hr.fitSY) * aPose;
+  hr.fitS = Math.sqrt(hr.fitSX * hr.fitSY);
+  hr.fitX += (hr.tFitX - hr.fitX) * aPose;
+  hr.fitY += (hr.tFitY - hr.fitY) * aPose;
+  for (let i = 0; i < 5; i++) hr.featOff[i].lerp(hr.tFeatOff[i], aExpr);
+  if (hr.eyeLPivot && hr.eyeRPivot) {
+    hr.eyeLPivot.position.lerp(hr.tEyeL, aFast);
+    hr.eyeRPivot.position.lerp(hr.tEyeR, aFast);
+    hr.eyeScale += (hr.tEyeScale - hr.eyeScale) * aExpr;
+    hr.gazeX += (hr.tGazeX - hr.gazeX) * aFast;
+    hr.gazeY += (hr.tGazeY - hr.gazeY) * aFast;
+  }
+  hr.jawAng += (hr.tJawAng - hr.jawAng) * aFast;
+  hr.jawLat += (hr.tJawLat - hr.jawLat) * aExpr;
+  hr.jawFwd += (hr.tJawFwd - hr.jawFwd) * aExpr;
+  const ex = hr.expr, tex = hr.tExpr;
+  for (let i = 0; i < EXPR_KEYS.length; i++) {
+    const k = EXPR_KEYS[i];
+    const a = (k === "blinkL" || k === "blinkR" || k === "jawOpen") ? aFast : aExpr;
+    ex[k] += (tex[k] - ex[k]) * a;
+  }
+  applyHeadTransforms(hr);
+}
+
 function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr = null) {
   tmpM.fromArray(matrixData);
   const e = tmpM.elements;                               // accept either memory layout
   if (Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14]) < 1e-6 && Math.abs(e[3]) + Math.abs(e[7]) + Math.abs(e[11]) > 1e-3) tmpM.transpose();
   tmpM.decompose(tmpP, tmpQ, tmpS);
   const snapNow = !hr.found || hr.needSnap;
-  if (snapNow) {
-    hr.pos.copy(tmpP); hr.quat.copy(tmpQ); hr.scl.copy(tmpS);
-    hr.needSnap = false;
-  } else {
-    // Adaptive responsiveness: snappy on fast head moves, smooth when steady
-    const move = hr.pos.distanceTo(tmpP);
-    const pAlpha = move > 1.8 ? 0.85 : 0.65;
-    hr.pos.lerp(tmpP, pAlpha);
-    hr.quat.slerp(tmpQ, move > 1.8 ? 0.78 : 0.60);
-    hr.scl.lerp(tmpS, 0.6);
-  }
+  hr.tPos.copy(tmpP); hr.tQuat.copy(tmpQ); hr.tScl.copy(tmpS);
   hr.found = true; hr.lostAt = 0; hr.lms = lms;
   const anc = lms[1] || lms[168] || lms[0];
   if (anc) { hr.cx = anc.x; hr.cy = anc.y; }
-  hr.jaw += (jawOpen - hr.jaw) * (snapNow ? 1.0 : 0.65);
-  const ex = hr.expr;
+  hr.jaw = jawOpen;
   if (rawExpr) {
-    for (const k of EXPR_KEYS) {
-      const target = rawExpr[k] || 0;
-      const alpha = snapNow ? 1.0 : ((k === "blinkL" || k === "blinkR" || k === "jawOpen") ? 0.72 : 0.55);
-      ex[k] += (target - ex[k]) * alpha;
+    for (let i = 0; i < EXPR_KEYS.length; i++) {
+      const k = EXPR_KEYS[i];
+      hr.tExpr[k] = rawExpr[k] || 0;
     }
   }
-  tmpM.compose(hr.pos, hr.quat, hr.scl);                 // smoothed pose
+  const ex = hr.tExpr;
+  tmpM.compose(hr.tPos, hr.tQuat, hr.tScl);
 
   // Aspect-corrected dense 22-landmark global auto-fit: locks overall scale, aspect ratio, and screen position
   const ar = W / Math.max(1, H);
@@ -2305,7 +2373,7 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
     const sIso = S.autoFit !== false
       ? Math.max(0.45, Math.min(2.5, denIso > 1e-9 ? (numX + numY) / denIso : 1))
       : 1.0;
-    tmpEuler.setFromQuaternion(hr.quat, "YXZ");
+    tmpEuler.setFromQuaternion(hr.tQuat, "YXZ");
     if (S.autoFit !== false && Math.abs(tmpEuler.y) < 0.36 && Math.abs(tmpEuler.x) < 0.35 && jawFlex < 0.25 && denX > 1e-6 && denY > 1e-6) {
       const sxRaw = numX / denX, syRaw = numY / denY;
       if (sxRaw > 0.3 && syRaw > 0.3) {
@@ -2314,32 +2382,18 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
       }
     }
     const aspSqrt = S.autoFit !== false ? Math.sqrt(hr.autoAsp) : 1;
-    const targetSX = Math.max(0.45, Math.min(2.5, sIso / aspSqrt));
-    const targetSY = Math.max(0.45, Math.min(2.5, sIso * aspSqrt));
-    const sJump = Math.abs(targetSX - hr.fitSX) + Math.abs(targetSY - hr.fitSY);
-    const sAlpha = snapNow ? 1.0 : (sJump > 0.12 ? 0.80 : 0.58);
-    hr.fitSX += (targetSX - hr.fitSX) * sAlpha;
-    hr.fitSY += (targetSY - hr.fitSY) * sAlpha;
-    hr.fitS = Math.sqrt(hr.fitSX * hr.fitSY);
-
-    const targetX = (qmx - hr.fitSX * pmx) / ar;
-    const targetY = qmy - hr.fitSY * pmy;
-    const tAlpha = snapNow ? 1.0 : 0.88;
-    hr.fitX += (targetX - hr.fitX) * tAlpha;
-    hr.fitY += (targetY - hr.fitY) * tAlpha;
+    hr.tFitSX = Math.max(0.45, Math.min(2.5, sIso / aspSqrt));
+    hr.tFitSY = Math.max(0.45, Math.min(2.5, sIso * aspSqrt));
+    hr.tFitX = (qmx - hr.tFitSX * pmx) / ar;
+    hr.tFitY = qmy - hr.tFitSY * pmy;
   }
-  corr.set(hr.fitSX, 0, 0, hr.fitX,  0, hr.fitSY, 0, hr.fitY,  0, 0, 1, 0,  0, 0, 0, 1);
-  hr.cam.projectionMatrix.copy(baseProj).premultiply(corr);
-  hr.cam.projectionMatrixInverse.copy(hr.cam.projectionMatrix).invert();
 
-  // the user's manual fit: overall size, per-axis stretch and position (local +x is your left, so the mirror view flips it)
+  // Build target view-projection matrix for exact per-feature 3D back-projection
+  corr.set(hr.tFitSX, 0, 0, hr.tFitX,  0, hr.tFitSY, 0, hr.tFitY,  0, 0, 1, 0,  0, 0, 0, 1);
+  tmpM2.copy(baseProj).premultiply(corr);
   fitM.makeScale(S.fs * S.fw, S.fs * S.fh, S.fs * S.fd).setPosition(-S.fx, S.fy, S.fz);
-  hr.group.matrix.copy(tmpM).multiply(fitM);
-  hr.group.matrixWorldNeedsUpdate = true;
-  hr.group.visible = true;
-
-  // --- Exact Per-Feature 3D Back-Projection: locks eyes, eye sockets, brows, nose, mouth & jaw 1:1 to your real face ---
-  tmpM2.multiplyMatrices(hr.cam.projectionMatrix, hr.group.matrix);
+  tmpInvM.copy(tmpM).multiply(fitM);
+  tmpM2.multiply(tmpInvM);
   tmpInvM.copy(tmpM2).invert();
   const unproj = (anchorArr, lmX, lmY, out) => {
     tmpV.fromArray(anchorArr).applyMatrix4(tmpM2);
@@ -2354,23 +2408,18 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
     }
     return c ? { x: sx / c, y: sy / c } : null;
   };
-  const featAlpha = snapNow ? 1.0 : 0.55;
   const setFeat = (idx, lm, maxCm) => {
-    const f = hr.featOff[idx];
-    if (S.autoFit === false || !lm) {
-      f.multiplyScalar(snapNow ? 0 : 0.78);
-      return;
-    }
+    const f = hr.tFeatOff[idx];
+    if (S.autoFit === false || !lm) { f.set(0, 0, 0); return; }
     unproj(FEAT_ANCHORS[idx], lm.x, lm.y, tmpV2);
     tmpV2.x -= FEAT_ANCHORS[idx][0];
     tmpV2.y -= FEAT_ANCHORS[idx][1];
-    tmpV2.z = 0; // tangent (X,Y) only so muscles never push backward into bone/teeth
+    tmpV2.z = 0;
     const len = tmpV2.length();
     if (len > maxCm) tmpV2.multiplyScalar(maxCm / len);
-    f.lerp(tmpV2, featAlpha);
+    f.copy(tmpV2);
   };
 
-  // Eye socket centers from stable corner/lid landmarks (keeps eyeball centered even as pupil moves!)
   const reCtr = avgLm([33, 133, 159, 145]);
   const leCtr = avgLm([263, 362, 386, 374]);
   setFeat(0, reCtr, 1.25);
@@ -2378,27 +2427,23 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
   setFeat(2, lms[105], 1.15);
   setFeat(3, lms[334], 1.15);
   setFeat(4, lms[1], 0.90);
-  // Keep mouth/jaw slots zeroed so upper teeth, lower teeth, mandible & oral muscles stay 100% co-registered
-  hr.featOff[5].set(0, 0, 0);
-  hr.featOff[6].set(0, 0, 0);
-  hr.featOff[7].set(0, 0, 0);
+  hr.tFeatOff[5].set(0, 0, 0); hr.tFeatOff[6].set(0, 0, 0); hr.tFeatOff[7].set(0, 0, 0);
+  hr.featOff[5].set(0, 0, 0); hr.featOff[6].set(0, 0, 0); hr.featOff[7].set(0, 0, 0);
 
-  // Direct Eye Lock: place each 3D eyeball dead-center on the user's real eye socket + auto-scale to eye width
   if (hr.eyeLPivot && hr.eyeRPivot) {
     if (S.autoFit !== false && reCtr && leCtr) {
       unproj(EYE_R_BASE, reCtr.x, reCtr.y, tmpV2);
-      tmpV2.x = EYE_R_BASE[0] + Math.max(-1.45, Math.min(1.45, tmpV2.x - EYE_R_BASE[0]));
-      tmpV2.y = EYE_R_BASE[1] + Math.max(-1.45, Math.min(1.45, tmpV2.y - EYE_R_BASE[1]));
-      tmpV2.z = EYE_R_BASE[2] + Math.max(-0.55, Math.min(0.55, tmpV2.z - EYE_R_BASE[2]));
-      hr.eyeRPivot.position.lerp(tmpV2, snapNow ? 1.0 : 0.72);
-
+      hr.tEyeR.set(
+        EYE_R_BASE[0] + Math.max(-1.45, Math.min(1.45, tmpV2.x - EYE_R_BASE[0])),
+        EYE_R_BASE[1] + Math.max(-1.45, Math.min(1.45, tmpV2.y - EYE_R_BASE[1])),
+        EYE_R_BASE[2] + Math.max(-0.55, Math.min(0.55, tmpV2.z - EYE_R_BASE[2]))
+      );
       unproj(EYE_L_BASE, leCtr.x, leCtr.y, tmpV2);
-      tmpV2.x = EYE_L_BASE[0] + Math.max(-1.45, Math.min(1.45, tmpV2.x - EYE_L_BASE[0]));
-      tmpV2.y = EYE_L_BASE[1] + Math.max(-1.45, Math.min(1.45, tmpV2.y - EYE_L_BASE[1]));
-      tmpV2.z = EYE_L_BASE[2] + Math.max(-0.55, Math.min(0.55, tmpV2.z - EYE_L_BASE[2]));
-      hr.eyeLPivot.position.lerp(tmpV2, snapNow ? 1.0 : 0.72);
-
-      // Auto-scale eyeballs to match user's real palpebral fissure width so they fit naturally inside the sockets
+      hr.tEyeL.set(
+        EYE_L_BASE[0] + Math.max(-1.45, Math.min(1.45, tmpV2.x - EYE_L_BASE[0])),
+        EYE_L_BASE[1] + Math.max(-1.45, Math.min(1.45, tmpV2.y - EYE_L_BASE[1])),
+        EYE_L_BASE[2] + Math.max(-0.55, Math.min(0.55, tmpV2.z - EYE_L_BASE[2]))
+      );
       if (lms[33] && lms[133] && lms[263] && lms[362]) {
         unproj(CALIB_FIT[33].p, lms[33].x, lms[33].y, tmpV2);
         unproj(CALIB_FIT[133].p, lms[133].x, lms[133].y, tmpV3);
@@ -2406,18 +2451,13 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
         unproj(CALIB_FIT[263].p, lms[263].x, lms[263].y, tmpV2);
         unproj(CALIB_FIT[362].p, lms[362].x, lms[362].y, tmpV3);
         const wL = tmpV2.distanceTo(tmpV3);
-        const targetEyeScale = Math.max(0.76, Math.min(1.14, ((wR + wL) * 0.5) / 2.65));
-        hr.eyeScale += (targetEyeScale - hr.eyeScale) * (snapNow ? 1.0 : 0.25);
+        hr.tEyeScale = Math.max(0.76, Math.min(1.14, ((wR + wL) * 0.5) / 2.65));
       }
     } else {
-      tmpV2.fromArray(EYE_L_BASE); hr.eyeLPivot.position.lerp(tmpV2, 0.25);
-      tmpV2.fromArray(EYE_R_BASE); hr.eyeRPivot.position.lerp(tmpV2, 0.25);
-      hr.eyeScale += (1.0 - hr.eyeScale) * 0.25;
+      hr.tEyeL.fromArray(EYE_L_BASE);
+      hr.tEyeR.fromArray(EYE_R_BASE);
+      hr.tEyeScale = 1.0;
     }
-    hr.eyeLPivot.scale.setScalar(hr.eyeScale);
-    hr.eyeRPivot.scale.setScalar(hr.eyeScale);
-
-    // Combine blendshape gaze with real MediaPipe iris offset (#468 / #473) for razor-sharp eye contact
     let irisGX = gazeX, irisGY = gazeY;
     if (lms[468] && lms[33] && lms[133] && lms[473] && lms[263] && lms[362]) {
       const rw = Math.max(1e-4, Math.hypot(lms[133].x - lms[33].x, lms[133].y - lms[33].y));
@@ -2429,15 +2469,11 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
       irisGX = gazeX * 0.45 + ((gxR + gxL) * 0.5) * 0.55;
       irisGY = gazeY * 0.45 + ((gyR + gyL) * 0.5) * 0.55;
     }
-    hr.gazeX += (irisGX - hr.gazeX) * (snapNow ? 1.0 : 0.58);
-    hr.gazeY += (irisGY - hr.gazeY) * (snapNow ? 1.0 : 0.58);
-    const ry = Math.max(-1, Math.min(1, hr.gazeX)) * 0.42;
-    const rx = Math.max(-1, Math.min(1, -hr.gazeY)) * 0.30;
-    hr.eyeLPivot.rotation.set(rx, ry, 0);
-    hr.eyeRPivot.rotation.set(rx, ry, 0);
+    hr.tGazeX = irisGX;
+    hr.tGazeY = irisGY;
   }
 
-  // --- Exact Geometric Jaw Angle Solver: crisp closed-mouth bite lock + 1:1 opening (zero lateral noise drift) ---
+  // Exact Geometric Jaw Angle Solver
   const sc = S.exprScale || 1.0;
   const bsJaw = rawExpr ? ex.jawOpen : hr.jaw;
   let jawDropCm = Math.max(0, bsJaw - 0.08) * 2.8;
@@ -2454,18 +2490,26 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
     const gate = lipOpenCm > 0.55 ? 1.0 : sstep(0.07, 0.22, bsJaw);
     jawDropCm = geoCm * gate;
   }
-  const targetJawAng = Math.min(0.39, Math.asin(Math.min(0.38, jawDropCm / 11.43)) * (0.55 + 0.45 * sc));
-  hr.jawAng += (targetJawAng - hr.jawAng) * (snapNow ? 1.0 : 0.72);
-  // Deadzone lateral jaw & protrusion so resting bite stays dead-center symmetrical unless you deliberately shift your jaw
+  hr.tJawAng = Math.min(0.39, Math.asin(Math.min(0.38, jawDropCm / 11.43)) * (0.55 + 0.45 * sc));
   const rawLat = ex.jawLeft - ex.jawRight;
-  const jLat = (Math.abs(rawLat) > 0.16 ? Math.sign(rawLat) * (Math.abs(rawLat) - 0.16) / 0.84 : 0) * sc;
-  const jFwd = (ex.jawForward > 0.18 ? (ex.jawForward - 0.18) / 0.82 : 0) * sc;
-  hr.jawPivot.position.set(
-    META.jawPivot[0] + Math.max(-0.40, Math.min(0.40, jLat * 0.45)),
-    META.jawPivot[1] - hr.jawAng * 0.36,
-    META.jawPivot[2] + hr.jawAng * 0.68 + jFwd * 0.50
-  );
-  hr.jawPivot.rotation.set(hr.jawAng, jLat * 0.045, 0);
+  hr.tJawLat = (Math.abs(rawLat) > 0.16 ? Math.sign(rawLat) * (Math.abs(rawLat) - 0.16) / 0.84 : 0) * sc;
+  hr.tJawFwd = (ex.jawForward > 0.18 ? (ex.jawForward - 0.18) / 0.82 : 0) * sc;
+
+  if (snapNow) {
+    hr.needSnap = false;
+    hr.pos.copy(hr.tPos); hr.quat.copy(hr.tQuat); hr.scl.copy(hr.tScl);
+    hr.fitSX = hr.tFitSX; hr.fitSY = hr.tFitSY; hr.fitS = Math.sqrt(hr.fitSX * hr.fitSY);
+    hr.fitX = hr.tFitX; hr.fitY = hr.tFitY;
+    for (let i = 0; i < 5; i++) hr.featOff[i].copy(hr.tFeatOff[i]);
+    if (hr.eyeLPivot && hr.eyeRPivot) {
+      hr.eyeLPivot.position.copy(hr.tEyeL);
+      hr.eyeRPivot.position.copy(hr.tEyeR);
+      hr.eyeScale = hr.tEyeScale; hr.gazeX = hr.tGazeX; hr.gazeY = hr.tGazeY;
+    }
+    hr.jawAng = hr.tJawAng; hr.jawLat = hr.tJawLat; hr.jawFwd = hr.tJawFwd;
+    for (let i = 0; i < EXPR_KEYS.length; i++) hr.expr[EXPR_KEYS[i]] = hr.tExpr[EXPR_KEYS[i]];
+    applyHeadTransforms(hr);
+  }
 }
 
 const clipState = { on: 0, x: 1, y: 0, w: 0 };
@@ -3010,9 +3054,14 @@ function compositeOutput(lensRaw, faceLmsList, hands) {
 }
 
 const mIdxRef = { v: 0 }, tIdxRef = { v: 0 }, cIdxRef = { v: 0 };
-let avgRenderMs = 0;
+let avgRenderMs = 0, lastSmoothAt = 0;
 function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
   frameNo++;
+  const dtSec = lastSmoothAt ? (now - lastSmoothAt) / 1000 : 0.0167;
+  lastSmoothAt = now;
+  for (const hr of headRigs) {
+    if (hr.found && hr.group) stepHeadSmooth(hr, dtSec);
+  }
   // hands (up to 4 hands across 2 people, stably matched, tissues batched into 3 GPU InstancedMeshes!)
   const hasHands = !!(S.hands && hands && hands.length);
   if (hasHands) {
@@ -3128,8 +3177,11 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
     if (hands[0]) rows.push(["index fingertip", (1 - hands[0][8].x).toFixed(2) + ", " + hands[0][8].y.toFixed(2)]);
     const pm = S.peopleMode || "auto";
     const pTxt = pm === "auto" ? ("Auto (" + activeMaxFaces + "P)") : (pm + "P");
-    rows.push(["perf", fps + " fps · cam " + camFps + " · trk " + avgTrackMs.toFixed(1) + " ms (" + faceDelegate + ") · rnd " + avgRenderMs.toFixed(1) + " ms"],
-              ["mode", pTxt + " · " + (S.style === "solid" ? "Solid" : "X-ray") + (IS_MOBILE ? " · Mobile" : "")]);
+    const trkTxt = useWorkers
+      ? ("face " + faceHz + " Hz (" + avgTrackMs.toFixed(0) + "ms " + faceDelegate + ") · hand " + handHz + " Hz")
+      : ("trk " + avgTrackMs.toFixed(1) + " ms (" + faceDelegate + ")");
+    rows.push(["perf", fps + " fps · " + trkTxt + " · rnd " + avgRenderMs.toFixed(1) + " ms"],
+              ["mode", pTxt + " · " + (S.style === "solid" ? "Solid" : "X-ray") + (useWorkers ? " · 3-Core" : "")]);
     $("data").textContent = rows.map(r => pad(r[0]) + r[1]).join("\n");
   }
 
@@ -3464,11 +3516,161 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
   navigator.mediaDevices.addEventListener("devicechange", () => refreshCameras());
 }
 
-// ------------------------------ start-up ------------------------------
+// ------------------------------ parallel Web Workers (Core 2 Face + Core 3 Hands) ------------------------------
 let faceTracker = null, handTracker = null, faceDetector = null, mpVision = null, mpFiles = null, loadingFaceDet = false;
-let faceDelegate = "GPU", handDelegate = "GPU", detDelegate = "GPU", camFps = 0, avgTrackMs = 0;
+let faceWorker = null, handWorker = null, useWorkers = false;
+let faceDelegate = "GPU", handDelegate = "GPU", detDelegate = "GPU";
+let camFps = 0, faceHz = 0, handHz = 0, avgTrackMs = 0, avgHandMs = 0;
 let delegateBench = { stage: 0, n: 0, sum: 0, gpuMs: 0, switching: false };
 function resetDelegateBench() { delegateBench = { stage: 0, n: 0, sum: 0, gpuMs: 0, switching: false }; }
+
+// Classic Web Worker script (importScripts() works natively for MediaPipe WASM, and dynamic import() loads vision_bundle.mjs!)
+const TRACKER_WORKER_SRC = `
+let vision = null, files = null, tracker = null, det = null;
+let role = "face", modelUrl = "", detModelUrl = "", activeDel = "CPU", curNum = 1, lastTs = 0;
+let oc = null, octx = null;
+
+function getInput(bitmap) {
+  const w = bitmap.width, h = bitmap.height;
+  if (activeDel === "GPU") return bitmap;
+  if (!oc || oc.width !== w || oc.height !== h) {
+    oc = new OffscreenCanvas(w, h);
+    octx = oc.getContext("2d", { willReadFrequently: true });
+  }
+  octx.drawImage(bitmap, 0, 0, w, h);
+  return octx.getImageData(0, 0, w, h);
+}
+
+async function mkTracker(prefDel) {
+  const order = prefDel === "CPU" ? ["CPU", "GPU"] : ["GPU", "CPU"];
+  for (let i = 0; i < order.length; i++) {
+    const d = order[i];
+    try {
+      const t = role === "face"
+        ? await vision.FaceLandmarker.createFromOptions(files, {
+            baseOptions: { modelAssetPath: modelUrl, delegate: d },
+            runningMode: "VIDEO", numFaces: curNum,
+            outputFacialTransformationMatrixes: true, outputFaceBlendshapes: true
+          })
+        : await vision.HandLandmarker.createFromOptions(files, {
+            baseOptions: { modelAssetPath: modelUrl, delegate: d },
+            runningMode: "VIDEO", numHands: curNum
+          });
+      activeDel = d;
+      return t;
+    } catch (e) {
+      if (i === order.length - 1) throw e;
+    }
+  }
+}
+
+async function ensureDet() {
+  if (det || role !== "face" || !detModelUrl) return;
+  try {
+    det = await vision.FaceDetector.createFromOptions(files, {
+      baseOptions: { modelAssetPath: detModelUrl, delegate: activeDel },
+      runningMode: "VIDEO", minDetectionConfidence: 0.55
+    });
+  } catch (e) { det = null; }
+}
+
+self.onmessage = async ev => {
+  const m = ev.data;
+  if (m.type === "init") {
+    try {
+      role = m.role; modelUrl = m.modelUrl; detModelUrl = m.detModelUrl || ""; curNum = m.num || 1;
+      vision = await import(m.mpUrl + "/vision_bundle.mjs");
+      files = await vision.FilesetResolver.forVisionTasks(m.mpUrl + "/wasm");
+      tracker = await mkTracker(m.delegate || "CPU");
+      if (m.wantAutoDet) await ensureDet();
+      self.postMessage({ type: "ready", ok: true, delegate: activeDel });
+    } catch (err) {
+      self.postMessage({ type: "ready", ok: false, error: String(err && err.message || err) });
+    }
+    return;
+  }
+  if (m.type === "setNum") {
+    curNum = m.num;
+    try { if (tracker && tracker.setOptions) await tracker.setOptions(role === "face" ? { numFaces: curNum } : { numHands: curNum }); } catch (e) {}
+    return;
+  }
+  if (m.type === "enableDet") { await ensureDet(); return; }
+  if (m.type === "setDelegate") {
+    try {
+      const old = tracker;
+      tracker = await mkTracker(m.delegate);
+      try { if (old && old.close) old.close(); } catch (e) {}
+      self.postMessage({ type: "delegate", delegate: activeDel });
+    } catch (e) {
+      self.postMessage({ type: "delegate", delegate: activeDel });
+    }
+    return;
+  }
+  if (m.type === "frame") {
+    const bmp = m.bitmap;
+    const t0 = performance.now();
+    try {
+      if (!tracker || !bmp) { self.postMessage({ type: "skip" }); return; }
+      const ts = Math.max(lastTs + 1, Math.round(m.ts || performance.now()));
+      lastTs = ts;
+      const inp = getInput(bmp);
+      if (role === "face") {
+        const fr = tracker.detectForVideo(inp, ts);
+        const fls = fr.faceLandmarks || [];
+        const mats = fr.facialTransformationMatrixes || [];
+        const bss = fr.faceBlendshapes || [];
+        const dets = [];
+        for (let i = 0; i < Math.min(fls.length, curNum); i++) {
+          if (!fls[i] || !mats[i]) continue;
+          let bMap = null;
+          if (bss[i] && bss[i].categories) {
+            bMap = {};
+            const cats = bss[i].categories;
+            for (let j = 0; j < cats.length; j++) bMap[cats[j].categoryName] = cats[j].score;
+          }
+          dets.push({ lms: fls[i], matData: new Float32Array(mats[i].data), bMap });
+        }
+        let auto2P = false;
+        if (m.probe2P && curNum === 1 && det) {
+          try {
+            const fd = det.detectForVideo(inp, ts);
+            if ((fd.detections || []).length >= 2) auto2P = true;
+          } catch (e) {}
+        }
+        self.postMessage({ type: "result", dets, auto2P, ms: performance.now() - t0 });
+      } else {
+        const hr = tracker.detectForVideo(inp, ts);
+        const hands = (hr.landmarks || []).slice(0, curNum);
+        const hd = hr.handedness || hr.handednesses || [];
+        const sides = hands.map((h, i) => !!(hd[i] && hd[i][0] && hd[i][0].categoryName === "Left"));
+        self.postMessage({ type: "result", hands, sides, ms: performance.now() - t0 });
+      }
+    } catch (err) {
+      self.postMessage({ type: "error", error: String(err && err.message || err) });
+    } finally {
+      if (bmp && bmp.close) try { bmp.close(); } catch (e) {}
+    }
+  }
+};
+`;
+
+function spawnTrackerWorker(cfg) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([TRACKER_WORKER_SRC], { type: "application/javascript" }));
+    const w = new Worker(url);
+    const timer = setTimeout(() => { try { w.terminate(); } catch (e) {} URL.revokeObjectURL(url); reject(new Error("worker timeout")); }, 20000);
+    w.onerror = e => { clearTimeout(timer); try { w.terminate(); } catch (err) {} URL.revokeObjectURL(url); reject(new Error(e.message || "worker error")); };
+    w.onmessage = ev => {
+      if (ev.data && ev.data.type === "ready") {
+        clearTimeout(timer);
+        URL.revokeObjectURL(url);
+        if (ev.data.ok) resolve({ worker: w, delegate: ev.data.delegate });
+        else { try { w.terminate(); } catch (e) {} reject(new Error(ev.data.error || "worker init failed")); }
+      }
+    };
+    w.postMessage(Object.assign({ type: "init", mpUrl: MP }, cfg));
+  });
+}
 
 async function createTrackersWithDelegate(prefDel) {
   const tryOrder = prefDel === "CPU" ? ["CPU", "GPU"] : ["GPU", "CPU"];
@@ -3488,6 +3690,13 @@ async function createTrackersWithDelegate(prefDel) {
 }
 
 async function switchTrackerDelegate(targetDel, persist = true) {
+  if (useWorkers) {
+    if (faceWorker) faceWorker.postMessage({ type: "setDelegate", delegate: targetDel });
+    if (handWorker) handWorker.postMessage({ type: "setDelegate", delegate: targetDel });
+    faceDelegate = targetDel; handDelegate = targetDel;
+    if (persist) { try { localStorage.setItem("xr_mp_delegate_v1", targetDel); } catch (e) {} }
+    return;
+  }
   if (!mpVision || !mpFiles || delegateBench.switching) return;
   delegateBench.switching = true;
   settingTrackerCap = true;
@@ -3517,24 +3726,55 @@ async function ensureFaceDetector() {
   } catch (e) { faceDetector = null; }
   loadingFaceDet = false;
 }
+
 async function loadTrackers() {
-  mpVision = await import(MP + "/vision_bundle.mjs");
-  mpFiles = await mpVision.FilesetResolver.forVisionTasks(MP + "/wasm");
   activeMaxFaces = S.peopleMode === "2" ? MAX_HEADS : 1;
-  activeMaxHands = activeMaxFaces > 1 ? MAX_HANDS : (IS_MOBILE ? 1 : 2);
+  activeMaxHands = activeMaxFaces > 1 ? MAX_HANDS : 2;
   let cachedDel = "";
   try { cachedDel = localStorage.getItem("xr_mp_delegate_v1") || ""; } catch (e) {}
   const eng = S.trackerEngine || "auto";
-  const prefDel = eng === "cpu" ? "CPU" : eng === "gpu" ? "GPU" : (IS_MOBILE && cachedDel ? cachedDel : "GPU");
+  // On Android (e.g. Pixel 10 Pro PowerVR), WASM XNNPACK CPU in parallel workers avoids GPU readPixels stalls & context switches!
+  const prefDel = eng === "cpu" ? "CPU" : eng === "gpu" ? "GPU" : (IS_ANDROID ? "CPU" : (IS_MOBILE && cachedDel ? cachedDel : "GPU"));
+  const canWork = typeof Worker === "function" && typeof OffscreenCanvas === "function" && typeof createImageBitmap === "function";
+
+  if (IS_MOBILE && canWork) {
+    try {
+      const [fwRes, hwRes] = await Promise.all([
+        spawnTrackerWorker({
+          role: "face", modelUrl: FACE_MODEL, detModelUrl: FACE_DET_MODEL,
+          num: activeMaxFaces, delegate: prefDel, wantAutoDet: (S.peopleMode || "auto") === "auto"
+        }),
+        spawnTrackerWorker({
+          role: "hand", modelUrl: HAND_MODEL, num: activeMaxHands, delegate: prefDel
+        }).catch(() => null)
+      ]);
+      faceWorker = fwRes.worker; faceDelegate = fwRes.delegate;
+      if (hwRes) { handWorker = hwRes.worker; handDelegate = hwRes.delegate; }
+      useWorkers = true;
+      delegateBench.stage = 3;
+      syncUI();
+      return;
+    } catch (e) {
+      // Seamless fallback to main-thread tracking if worker init isn't supported on this browser
+      if (faceWorker) { try { faceWorker.terminate(); } catch (err) {} faceWorker = null; }
+      if (handWorker) { try { handWorker.terminate(); } catch (err) {} handWorker = null; }
+      useWorkers = false;
+    }
+  }
+
+  mpVision = await import(MP + "/vision_bundle.mjs");
+  mpFiles = await mpVision.FilesetResolver.forVisionTasks(MP + "/wasm");
   const { nf, nfDel, nh, nhDel } = await createTrackersWithDelegate(prefDel);
   faceTracker = nf; faceDelegate = nfDel;
   handTracker = nh; handDelegate = nhDel;
-  // On mobile in Auto mode (not yet benchmarked), let liveLoop benchmark GPU vs CPU (XNNPACK SIMD) automatically!
   if (!IS_MOBILE || eng !== "auto" || cachedDel) delegateBench.stage = 3;
-  // On desktop (or when Auto people mode is active), load tiny 224 KB BlazeFace detector for automatic 1P -> 2P detection
   if (!IS_MOBILE || (S.peopleMode || "auto") === "auto") await ensureFaceDetector();
   syncUI();
 }
+window.addEventListener("beforeunload", () => {
+  if (faceWorker) try { faceWorker.terminate(); } catch (e) {}
+  if (handWorker) try { handWorker.terminate(); } catch (e) {}
+});
 
 function liveLoop() {
   let lastVideoTime = -1, lastTrackTs = 0, said = "";
@@ -3544,7 +3784,160 @@ function liveLoop() {
   let lastFaceLmsList = [], cachedHands = [], cachedSides = [];
   const say = (t, c) => { if (said !== t) { said = t; setStatus(t, c); } };
 
-  // Runs MediaPipe strictly once per NEW camera frame (zero-copy GPU <video> input, 1P ROI fast path + Auto 2P detection)
+  function updateStatusText(hands) {
+    const headCount = headRigs.filter(hr => hr.found).length;
+    const handMsg = hands.length ? (" " + hands.length + (hands.length === 1 ? " hand on." : " hands on.")) : "";
+    say(headCount >= 2 ? "Tracking 2 heads." + handMsg
+      : headCount === 1 ? "Tracking your head." + handMsg
+      : hands.length ? "Hand found. Face the camera to see inside your head."
+      : "No face found. Face the camera, with light on your face.", headCount || hands.length ? "ok" : "bad");
+  }
+
+  // -------------------- 3-CORE PARALLEL WORKER MODE (Main Thread 60 FPS + Face Core + Hand Core) --------------------
+  if (useWorkers && faceWorker) {
+    let faceBusy = false, handBusy = false;
+    let lastFaceVidTime = -1, lastHandVidTime = -1, lastHandDispatchAt = 0;
+    let faceCnt = 0, faceHzAt = performance.now(), handCnt = 0, handHzAt = performance.now();
+    let lastRenderAt = 0;
+
+    function grabBitmap(shortSide) {
+      const vw = video.videoWidth || 480, vh = video.videoHeight || 360;
+      const rw = vw <= vh ? shortSide : Math.max(64, Math.round(shortSide * (vw / vh)));
+      const rh = vh < vw ? shortSide : Math.max(64, Math.round(shortSide * (vh / vw)));
+      return createImageBitmap(video, { resizeWidth: rw, resizeHeight: rh, resizeQuality: "low" }).catch(() => {
+        if (trackCanvas.width !== rw || trackCanvas.height !== rh) { trackCanvas.width = rw; trackCanvas.height = rh; }
+        trackCtx.drawImage(video, 0, 0, rw, rh);
+        return createImageBitmap(trackCanvas);
+      });
+    }
+
+    faceWorker.onmessage = ev => {
+      const d = ev.data;
+      if (!d) return;
+      if (d.type === "delegate") { faceDelegate = d.delegate; return; }
+      faceBusy = false;
+      if (d.type === "error") { say("Face tracker error: " + d.error, "bad"); return; }
+      if (d.type !== "result") return;
+
+      const now = performance.now();
+      faceCnt++;
+      if (now - faceHzAt >= 1000) { faceHz = Math.round(faceCnt * 1000 / (now - faceHzAt)); faceCnt = 0; faceHzAt = now; }
+      avgTrackMs = avgTrackMs ? (avgTrackMs * 0.82 + d.ms * 0.18) : d.ms;
+
+      const maxFaces = activeMaxFaces;
+      const dets = d.dets || [];
+      const allowedRigs = headRigs.slice(0, maxFaces);
+      const matched = matchFacesToRigs(dets, allowedRigs);
+      const seenRigs = new Set();
+      const fls = [];
+      for (const m of matched) {
+        const { lms, matData, bMap } = m.det;
+        let jaw = 0, gazeX = 0, gazeY = 0, rawExpr = null;
+        if (bMap) {
+          jaw = bMap.jawOpen || 0;
+          gazeX = ((bMap.eyeLookOutLeft || 0) + (bMap.eyeLookInRight || 0) - (bMap.eyeLookInLeft || 0) - (bMap.eyeLookOutRight || 0)) * 0.65;
+          gazeY = ((bMap.eyeLookUpLeft || 0) + (bMap.eyeLookUpRight || 0) - (bMap.eyeLookDownLeft || 0) - (bMap.eyeLookDownRight || 0)) * 0.65;
+          rawExpr = extractExpressions(bMap, lms);
+        }
+        updateHead(m.rig, matData, lms, jaw, gazeX, gazeY, rawExpr);
+        seenRigs.add(m.rig);
+        fls.push(lms);
+      }
+      for (const hr of headRigs) {
+        if (!seenRigs.has(hr)) {
+          if (hr.id >= maxFaces) { hr.found = false; hr.lostAt = 0; }
+          else if (hr.found) {
+            if (!hr.lostAt) hr.lostAt = now;
+            if (now - hr.lostAt > 280) hr.found = false;
+          }
+        }
+      }
+      lastFaceLmsList = fls;
+
+      if ((S.peopleMode || "auto") === "auto") {
+        if (d.auto2P && activeMaxFaces === 1) { lastTwoFaceAt = now; setTrackerCapacity(2); }
+        else if (activeMaxFaces >= 2) {
+          if (fls.length >= 2) lastTwoFaceAt = now;
+          else if (lastTwoFaceAt && (now - lastTwoFaceAt) > 5000) setTrackerCapacity(1);
+        }
+      }
+      updateStatusText(cachedHands);
+    };
+
+    if (handWorker) {
+      handWorker.onmessage = ev => {
+        const d = ev.data;
+        if (!d) return;
+        if (d.type === "delegate") { handDelegate = d.delegate; return; }
+        handBusy = false;
+        if (d.type !== "result") return;
+        const now = performance.now();
+        handCnt++;
+        if (now - handHzAt >= 1000) { handHz = Math.round(handCnt * 1000 / (now - handHzAt)); handCnt = 0; handHzAt = now; }
+        avgHandMs = avgHandMs ? (avgHandMs * 0.82 + d.ms * 0.18) : d.ms;
+        if (S.hands || S.reveal === "lens" || S.showdata) {
+          cachedHands = d.hands || [];
+          cachedSides = d.sides || [];
+          if (cachedHands.length) lastHandSeenAt = now;
+        } else {
+          cachedHands = []; cachedSides = [];
+        }
+        updateStatusText(cachedHands);
+      };
+    }
+
+    function workerStep() {
+      const now = performance.now();
+      if (video.readyState >= 2) {
+        const vt = video.currentTime;
+        // Dispatch to Face Worker (Core 2) immediately whenever idle on a new camera frame
+        if (!faceBusy && !settingTrackerCap && vt !== lastFaceVidTime) {
+          faceBusy = true;
+          lastFaceVidTime = vt;
+          const probe2P = (S.peopleMode || "auto") === "auto" && activeMaxFaces === 1 && (now - lastAutoProbeAt) > 1200;
+          if (probe2P) lastAutoProbeAt = now;
+          const ts = Math.max(lastTrackTs + 1, Math.round(now));
+          lastTrackTs = ts;
+          grabBitmap(192).then(bmp => {
+            if (!bmp) { faceBusy = false; return; }
+            faceWorker.postMessage({ type: "frame", bitmap: bmp, ts, probe2P }, [bmp]);
+          }).catch(() => { faceBusy = false; });
+        }
+        // Dispatch to Hand Worker (Core 3) independently for FULL 2 HANDS with ZERO impact on Face or 60 FPS Render!
+        const wantHands = !!(handWorker && (S.hands || S.reveal === "lens" || S.showdata));
+        if (!wantHands) {
+          cachedHands = []; cachedSides = [];
+        } else if (!handBusy && !settingTrackerCap && vt !== lastHandVidTime) {
+          const handActive = (now - lastHandSeenAt) < 1200;
+          if (handActive || (now - lastHandDispatchAt) >= 180) {
+            handBusy = true;
+            lastHandVidTime = vt;
+            lastHandDispatchAt = now;
+            const ts = Math.max(lastTrackTs + 1, Math.round(now));
+            lastTrackTs = ts;
+            grabBitmap(224).then(bmp => {
+              if (!bmp) { handBusy = false; return; }
+              handWorker.postMessage({ type: "frame", bitmap: bmp, ts }, [bmp]);
+            }).catch(() => { handBusy = false; });
+          }
+        }
+      }
+      // Pace mobile display rendering to a locked silky 60 FPS (avoids 120 Hz thermal throttling on Pixel 10 Pro!)
+      if (IS_MOBILE && (now - lastRenderAt) < 15.2 && !needRedraw) return;
+      lastRenderAt = now;
+      needRedraw = false;
+      renderFrame(now, lastFaceLmsList, cachedHands, cachedSides, performance.now());
+    }
+    liveStepFn = workerStep;
+    function wRaf() {
+      requestAnimationFrame(wRaf);
+      if (!document.hidden) workerStep();
+    }
+    wRaf();
+    return;
+  }
+
+  // -------------------- MAIN-THREAD ZERO-COPY GPU PATH (Desktop PCs 60-144 FPS + Fallback) --------------------
   function trackVideoFrame(now) {
     if (video.readyState < 2 || video.currentTime === lastVideoTime || settingTrackerCap) return false;
     lastVideoTime = video.currentTime;
@@ -3560,7 +3953,6 @@ function liveLoop() {
     const maxHands = activeMaxHands;
     let faceLmsList = [], hands = cachedHands, sides = cachedSides;
     try {
-      // On mobile, INTERLEAVE hand tracking on its own alternating frame (NEVER running face + hand back-to-back in 1 frame!)
       let runHandNow = false;
       const wantHands = !!(handTracker && (S.hands || S.reveal === "lens" || S.showdata));
       if (wantHands) {
@@ -3574,7 +3966,6 @@ function liveLoop() {
       }
       const runFaceNow = !(IS_MOBILE && runHandNow && lastFaceLmsList.length > 0);
 
-      // Zero-copy GPU path: feed <video> straight into GPU MediaPipe; only blit to compact trackCanvas when running on CPU delegate
       const needCpuCanvas = (runFaceNow && faceDelegate === "CPU") || (runHandNow && handDelegate === "CPU");
       if (needCpuCanvas) {
         trackCtx.drawImage(video, 0, 0, trackCanvas.width, trackCanvas.height);
@@ -3586,11 +3977,9 @@ function liveLoop() {
         const tf0 = performance.now();
         const fr = faceTracker.detectForVideo(faceSrc, ts);
         const faceMs = performance.now() - tf0;
-        // Mobile GPU <-> CPU (WASM XNNPACK SIMD) auto-tuner: if GPU WebGL2 stalls >24ms (e.g. PowerVR readPixels),
-        // benchmark CPU SIMD for 10 frames and lock in whichever delegate is genuinely faster for this phone!
         if (IS_MOBILE && (S.trackerEngine || "auto") === "auto" && delegateBench.stage < 3 && !delegateBench.switching) {
           delegateBench.n++;
-          if (delegateBench.n > 3) delegateBench.sum += faceMs; // skip 3 warmup frames
+          if (delegateBench.n > 3) delegateBench.sum += faceMs;
           if (delegateBench.n >= 13) {
             const avg = delegateBench.sum / 10;
             if (delegateBench.stage === 0) {
@@ -3650,8 +4039,6 @@ function liveLoop() {
         lastFaceLmsList = faceLmsList;
       }
 
-      // Auto 1P <-> 2P: probe at ~0.8 Hz with tiny BlazeFace when solo; seamlessly upgrade to 2P when 2nd person appears,
-      // and drop back to blazing-fast 1P ROI tracking 5s after the 2nd person leaves.
       if ((S.peopleMode || "auto") === "auto" && runFaceNow) {
         if (activeMaxFaces === 1 && faceDetector && (now - lastAutoProbeAt) > 1200) {
           lastAutoProbeAt = now;
@@ -3683,28 +4070,19 @@ function liveLoop() {
 
     const trkMs = performance.now() - t0;
     avgTrackMs = avgTrackMs ? (avgTrackMs * 0.85 + trkMs * 0.15) : trkMs;
-
-    const headCount = headRigs.filter(hr => hr.found).length;
-    const handMsg = hands.length ? (" " + hands.length + (hands.length === 1 ? " hand on." : " hands on.")) : "";
-    say(headCount >= 2 ? "Tracking 2 heads." + handMsg
-      : headCount === 1 ? "Tracking your head." + handMsg
-      : hands.length ? "Hand found. Face the camera to see inside your head."
-      : "No face found. Face the camera, with light on your face.", headCount || hands.length ? "ok" : "bad");
+    updateStatusText(hands);
     return true;
   }
 
   function step() {
     const now = performance.now();
     const gotFrame = trackVideoFrame(now);
-    // Desktop: uncapped 60-144 FPS render loop.
-    // Mobile: render strictly on new camera frames (or UI edits) instead of spinning 120 Hz on duplicate frames and stalling the phone GPU!
     if (!IS_MOBILE || gotFrame || needRedraw) {
       needRedraw = false;
       renderFrame(now, lastFaceLmsList, cachedHands, cachedSides, performance.now());
     }
   }
   liveStepFn = step;
-  // Uncapped native display refresh (60-144 FPS) WebGL render loop, decoupled from 30 fps webcam arrival!
   function rafTick() {
     requestAnimationFrame(rafTick);
     if (!document.hidden) step();
@@ -3813,7 +4191,7 @@ $("start").onclick = async () => {
     stageName = "trackers";
     setStatus("Loading the face and hand trackers (first time takes a few seconds)…");
     await loadTrackers();
-    if (!handTracker) { $("L_hands").disabled = true; $("L_handLigaments").disabled = true; }
+    if (!handTracker && !handWorker) { $("L_hands").disabled = true; $("L_handLigaments").disabled = true; }
     resize();
     updateVcamButton();
     liveLoop();

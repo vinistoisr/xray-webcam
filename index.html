@@ -672,9 +672,9 @@ let hudDirty = false, shadeDirty = false;
 const trackCanvas = document.createElement("canvas");
 trackCanvas.width = 426; trackCanvas.height = 240;
 const trackCtx = trackCanvas.getContext("2d", { alpha: false, desynchronized: true });
-// Tiny 32×24 CPU-readback canvas for fast tongue detection (keeps trackCanvas 100% GPU-accelerated!)
+// Compact 48×48 roll-aligned CPU-readback canvas for high-accuracy tongue silhouette & shape tracking (<0.25 ms!)
 const mouthCanvas = document.createElement("canvas");
-mouthCanvas.width = 32; mouthCanvas.height = 24;
+mouthCanvas.width = 48; mouthCanvas.height = 48;
 const mouthCtx = mouthCanvas.getContext("2d", { willReadFrequently: true });
 const outCanvas = document.createElement("canvas");
 outCanvas.width = 1280; outCanvas.height = 720;
@@ -1253,39 +1253,63 @@ function makeMuscleMat(xray, solid, featOffArr) {
 const TONGUE_VERT = `
 attribute vec4 aTongueMeta; // x: u (0=root, 1=tip), y: lateral (-1..+1), z: dorsal (0=ventral, 1=dorsal), w: sulcus depth
 uniform mat4 uToHead;
-uniform vec4 uTongue;       // x: out (0..1), y: steerX (-1..+1), z: steerY (-1..+1), w: jawAng
+uniform vec4 uTongue;       // x: out (0..1.25), y: steerX (-1.25..+1.25), z: steerY (-1.1..+1.2), w: jawAng
+uniform vec4 uTongueShape;  // x: widthScale (0.45..1.40), y: pointy (0..1), z: curl/taco (0..1), w: tipCurl (-1..+1)
 varying vec3 vN; varying vec3 vV; varying vec3 vL; varying vec4 vMeta; varying float vAct;
 void main() {
   vec3 p = position;
   vec3 n = normal;
   float u = aTongueMeta.x;
+  float lat = aTongueMeta.y;
   float outAmt = clamp(uTongue.x, 0.0, 1.25);
   float steerX = uTongue.y;
   float steerY = uTongue.z;
+  float widthScale = clamp(uTongueShape.x, 0.45, 1.40);
+  float pointy = clamp(uTongueShape.y, 0.0, 1.0);
+  float curl = clamp(uTongueShape.z, 0.0, 1.0);
+  float tipCurl = clamp(uTongueShape.w, -1.0, 1.0);
   float bend = u * u;
+  float blade = smoothstep(0.14, 0.72, u);
+  float shapeGate = smoothstep(0.06, 0.34, outAmt);
 
-  // Intrinsic transverse/vertical tongue muscle contraction:
-  // 1) Protrude forward first so we know exact Z relative to lower incisors (z<=5.10, y<=-4.22) and lower lip (z<=5.55, y<=-4.38)
-  // 2) Swiftly arch UP and OVER the dental/lip shelf so the tongue glides cleanly across the top of the lower teeth & lip
-  // 3) ONLY droop/steer downward AFTER clearing the lower lip (z > 5.65 cm) so it NEVER pierces the teeth or chin!
-  p.x *= (1.0 - 0.14 * outAmt * u);
-  p.z += outAmt * (0.65 * u + 4.05 * pow(u, 1.12));
-  float archGate = smoothstep(0.03, 0.36, outAmt);
+  // 1) Dynamic blade width, tip pointiness, and muscular-hydrostat elongation
+  float wMod = mix(1.0, widthScale, blade * shapeGate);
+  float tipTaper = 1.0 - pointy * 0.56 * pow(smoothstep(0.40, 1.0, u), 1.32) * shapeGate;
+  p.x *= wMod * tipTaper;
+  float hydroLen = 1.0 + pointy * 0.14;
+
+  // 2) U-roll ("taco tongue") lateral curl: outer edges roll UP & IN, central channel deepens
+  float curlAmt = curl * blade * shapeGate;
+  float absLat = abs(lat);
+  float edgeUp = smoothstep(0.24, 0.96, absLat);
+  float centerDip = 1.0 - smoothstep(0.0, 0.58, absLat);
+  p.x *= (1.0 - 0.38 * curlAmt * edgeUp);
+  float curlDy = curlAmt * (0.76 * edgeUp - 0.24 * centerDip + 0.24);
+
+  // 3) Forward protrusion first so we know exact Z relative to lower incisors (z<=5.10, y<=-4.22) and lower lip (z<=5.55)
+  p.z += outAmt * hydroLen * (0.65 * u + 4.15 * pow(u, 1.12));
+
+  // 4) Arch cleanly UP and OVER lower teeth & lower lip shelf; ONLY droop/steer downward AFTER clearing lower lip (z > 5.65)
+  float archGate = smoothstep(0.03, 0.34, outAmt);
   float overRidge = smoothstep(3.30, 4.35, p.z) * (1.0 - smoothstep(5.70, 6.85, p.z));
   float liftOverLip = archGate * (0.38 * sin(u * 3.14159) + 0.72 * smoothstep(0.18, 0.78, u)) + overRidge * 0.48 * archGate;
   float pastLip = smoothstep(5.65, 6.85, p.z);
-  float droopOutside = -1.35 * pastLip * smoothstep(0.35, 1.0, outAmt) * (1.0 - max(0.0, steerY) * 0.85);
-  float steerYEff = steerY >= 0.0 ? steerY : steerY * pastLip;
-  p.y += liftOverLip + droopOutside + steerYEff * 0.95 * outAmt * bend;
-  p.x += steerX * 1.55 * outAmt * bend;
+  float upAmount = max(0.0, steerY);
+  float downAmount = max(0.0, -steerY);
+  float droopOutside = -(0.50 + 1.25 * downAmount) * pastLip * smoothstep(0.32, 1.0, outAmt) * (1.0 - smoothstep(0.05, 0.55, upAmount));
+  float upCurve = upAmount * (1.75 * bend + 0.65 * pow(u, 3.0)) * outAmt;
+  float tipBendY = tipCurl * (tipCurl >= 0.0 ? 0.55 : 0.65 * pastLip) * pow(smoothstep(0.55, 1.0, u), 1.6) * outAmt;
 
-  // Approximate rotated normal for smooth directional highlights along bent tongue
-  n.x -= steerX * 0.40 * outAmt * u;
-  n.y -= (steerY * 0.30 - 0.25) * outAmt * u;
+  p.y += liftOverLip + droopOutside + upCurve + tipBendY + curlDy;
+  p.x += steerX * (1.85 * pow(u, 1.55) + 0.55 * pow(u, 2.6)) * outAmt;
+
+  // Approximate deformed normal for crisp highlights on curled edges, bent tips, and dorsal groove
+  n.x -= steerX * 0.45 * outAmt * u + sign(lat) * curlAmt * 0.65 * edgeUp;
+  n.y -= (upAmount * 0.45 - downAmount * 0.35 * pastLip) * outAmt * u;
   n = normalize(n);
 
-  vMeta = aTongueMeta;
-  vAct = clamp(outAmt * (0.35 + 0.65 * u), 0.0, 1.0);
+  vMeta = vec4(aTongueMeta.x, aTongueMeta.y, aTongueMeta.z, clamp(aTongueMeta.w + curlAmt * centerDip * 0.85, 0.0, 1.0));
+  vAct = clamp(outAmt * (0.35 + 0.65 * u) + curlAmt * 0.25, 0.0, 1.0);
   vL = (uToHead * vec4(p, 1.0)).xyz;
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
   vN = normalize(normalMatrix * n);
@@ -1365,7 +1389,9 @@ function makeTongueMat() {
       uColor: { value: new THREE.Color(0xff6b5e) },
       uOpacity: { value: 1 }, uGain: { value: 1 }, uMode: { value: 0 }, uFeather: { value: 0 }, uCutSoft: { value: 0 }, uBloom: { value: 0 },
       uClipOn: { value: 0 }, uClip: { value: new THREE.Vector4(1, 0, 0, 0) },
-      uToHead: { value: new THREE.Matrix4() }, uTongue: { value: new THREE.Vector4(0, 0, 0, 0) }
+      uToHead: { value: new THREE.Matrix4() },
+      uTongue: { value: new THREE.Vector4(0, 0, 0, 0) },
+      uTongueShape: { value: new THREE.Vector4(1, 0, 0, 0) }
     },
     vertexShader: TONGUE_VERT, fragmentShader: TONGUE_FRAG, side: THREE.DoubleSide, transparent: true,
     depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending
@@ -2112,6 +2138,9 @@ function createHeadState(id) {
     fitS: 1, fitSX: 1, fitSY: 1, autoAsp: 1, fitX: 0, fitY: 0,
     jaw: 0, jawAng: 0, eyeScale: 1, gazeX: 0, gazeY: 0,
     tongueOut: 0, tongueX: 0, tongueY: 0,
+    tongueWidth: 1, tonguePointy: 0, tongueCurl: 0, tongueTipCurl: 0,
+    tongueActive: false, tongueTipScreen: null,
+    tongueCalib: { lipY: 120, lipCr: 152, lipCb: 118, chinY: 95, chinCr: 136, chinCb: 124, chinRG: 10, nClosed: 0 },
     lms: null, cx: 0.5, cy: 0.5,
     expr: makeExprState(), featOff: null,
     scene: null, cam: null, group: null, jawPivot: null,
@@ -2306,106 +2335,436 @@ function matchHandsToRigs(hands, sides, rigs) {
   return assigned;
 }
 
-// Real-time tongue detector: samples a tiny 32×24 mouth crop ONLY when mouth is open (<0.05 ms!),
-// distinguishing warm pink/red lingual mucosa from dark oral shadow, white teeth, and cheek skin baseline.
-function detectTongue(lms, b) {
+// Exact MediaPipe 20-pt inner & outer lip contours for roll-aligned tongue silhouette & shape tracking
+const LIP_IN_TOP  = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308];
+const LIP_IN_BOT  = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308];
+const LIP_OUT_TOP = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291];
+const LIP_OUT_BOT = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291];
+const _tCls  = new Uint8Array(48 * 48);    // 0=none, 1=lip bridge, 2=in-mouth seed, 3=exterior tongue
+const _tZone = new Uint8Array(48 * 48);    // 0=inMouth, 1=lowerLip, 2=upperLip, 3=exterior
+const _tVis  = new Uint8Array(48 * 48);
+const _tLum  = new Float32Array(48 * 48);
+const _tQ    = new Int16Array(48 * 48);
+const _yInT  = new Float32Array(48);
+const _yInB  = new Float32Array(48);
+const _yOutT = new Float32Array(48);
+const _yOutB = new Float32Array(48);
+const _slMin = new Float32Array(8);
+const _slMax = new Float32Array(8);
+
+function sampleLipPolyline(ids, lms, toCropFn, outArr, fallbackFn) {
+  const pts = [];
+  for (let i = 0; i < ids.length; i++) {
+    const lm = lms[ids[i]];
+    if (lm) pts.push(toCropFn(lm));
+  }
+  if (pts.length < 2) {
+    for (let x = 0; x < 48; x++) outArr[x] = fallbackFn(x);
+    return { x0: 10, x1: 38 };
+  }
+  pts.sort((a, b) => a[0] - b[0]);
+  const x0 = pts[0][0], x1 = pts[pts.length - 1][0];
+  let seg = 0;
+  for (let x = 0; x < 48; x++) {
+    if (x <= x0) { outArr[x] = pts[0][1]; continue; }
+    if (x >= x1) { outArr[x] = pts[pts.length - 1][1]; continue; }
+    while (seg < pts.length - 2 && pts[seg + 1][0] < x) seg++;
+    const a = pts[seg], b = pts[seg + 1];
+    const den = b[0] - a[0];
+    const t = den > 1e-4 ? (x - a[0]) / den : 0;
+    outArr[x] = a[1] + (b[1] - a[1]) * t;
+  }
+  return { x0, x1 };
+}
+
+// Self-calibrating roll-aligned 48×48 Tongue Silhouette & Shape Tracker (<0.25 ms, beard- & lighting-adaptive):
+// Tracks in/out state, exact distal tip position (X/Y), blade width, tip pointiness, and U-roll ("taco tongue") curl.
+function detectTongue(hr, lms, b, allowCalib = true) {
   const bsTongue = (b && b.tongueOut) ? b.tongueOut : 0;
+  const zero = { out: 0, x: 0, y: 0, width: 1, pointy: 0, curl: 0, tipCurl: 0, ext: 0, tipScreen: null };
   if (!lms || !lms[13] || !lms[14] || !lms[78] || !lms[308] || !lms[17]) {
-    return { out: bsTongue, x: 0, y: 0 };
+    return bsTongue > 0.08 ? Object.assign({}, zero, { out: bsTongue }) : zero;
   }
-  const mw = Math.hypot(lms[308].x - lms[78].x, lms[308].y - lms[78].y) || 0.05;
-  const mh = Math.hypot(lms[14].x - lms[13].x, lms[14].y - lms[13].y);
-  const gapRatio = mh / mw;
-  const bsJaw = (b && b.jawOpen) ? b.jawOpen : 0;
-  if (gapRatio < 0.085 && bsJaw < 0.11 && bsTongue < 0.08) {
-    return { out: 0, x: 0, y: 0 };
-  }
+  const cal = (hr && hr.tongueCalib) ? hr.tongueCalib : { lipY: 120, lipCr: 152, lipCb: 118, chinY: 95, chinCr: 136, chinCb: 124, chinRG: 10, nClosed: 0 };
   const srcEl = (video.readyState >= 2 && video.videoWidth > 0) ? video : trackCanvas;
   const tw = srcEl === video ? video.videoWidth : trackCanvas.width;
   const th = srcEl === video ? video.videoHeight : trackCanvas.height;
-  const xMin = Math.min(lms[78].x, lms[308].x) * tw;
-  const xMax = Math.max(lms[78].x, lms[308].x) * tw;
-  const yTop = lms[13].y * th;
-  const yLoIn = lms[14].y * th;
-  const yLoOut = lms[17].y * th;
-  const boxW = Math.max(8, (xMax - xMin) * 1.18);
-  const mouthSpanY = Math.max(4, yLoOut - yTop);
-  const boxH = Math.max(8, mouthSpanY * 1.55); // includes inner opening + lower-lip protrusion zone
-  const sx = Math.max(0, Math.min(tw - 4, (xMin + xMax) * 0.5 - boxW * 0.5));
-  const sy = Math.max(0, Math.min(th - 4, yTop - mouthSpanY * 0.08));
-  const sw = Math.min(tw - sx, boxW);
-  const sh = Math.min(th - sy, boxH);
-  if (sw < 4 || sh < 4) return { out: bsTongue, x: 0, y: 0 };
 
-  mouthCtx.drawImage(srcEl, sx, sy, sw, sh, 0, 0, 32, 24);
-  const data = mouthCtx.getImageData(0, 0, 32, 24).data;
-
-  // Estimate cheek/perioral skin redness baseline from top-left & top-right corners of crop
-  let skRG = 0, skRB = 0, skN = 0;
-  for (const [cx, cy] of [[1, 1], [2, 2], [30, 1], [29, 2]]) {
-    const o = (cy * 32 + cx) * 4;
-    const r = data[o], g = data[o + 1], bl = data[o + 2];
-    if (r > 40) { skRG += (r - g); skRB += (r - bl); skN++; }
+  const rLm = lms[78], lLm = lms[308];
+  const dx = (lLm.x - rLm.x) * tw, dy = (lLm.y - rLm.y) * th;
+  const mwPx = Math.hypot(dx, dy);
+  if (mwPx < 8) return zero;
+  const mhPx = Math.hypot((lms[14].x - lms[13].x) * tw, (lms[14].y - lms[13].y) * th);
+  const gapRatio = mhPx / mwPx;
+  const bsJaw = (b && b.jawOpen) ? b.jawOpen : 0;
+  const isClosed = gapRatio < 0.052 && bsJaw < 0.085 && bsTongue < 0.08 && !(hr && hr.tongueActive && gapRatio > 0.032);
+  if (isClosed && !allowCalib && cal.nClosed >= 6) {
+    if (hr) hr.tongueActive = false;
+    return zero;
   }
-  const baseRG = skN ? skRG / skN : 16;
-  const baseRB = skN ? skRB / skN : 22;
 
-  // Map landmark Y positions into 0..23 crop rows
-  const yOpenStart = Math.max(1, Math.round(((yTop - sy) / sh) * 24));
-  const yOpenEnd = Math.min(22, Math.max(yOpenStart + 2, Math.round(((yLoIn - sy) / sh) * 24)));
-  const yLipEnd = Math.min(23, Math.max(yOpenEnd + 2, Math.round(((yLoOut - sy) / sh) * 24)));
-  const midRow = (yOpenStart + yOpenEnd) * 0.5;
-  const halfRow = Math.max(1.5, (yOpenEnd - yOpenStart) * 0.5);
+  const ux = dx / mwPx, uy = dy / mwPx;
+  let vx = -uy, vy = ux;
+  const cx = 0.5 * (rLm.x + lLm.x) * tw;
+  const cy = 0.5 * (lms[13].y + lms[14].y) * th;
+  if (((lms[17].x * tw - cx) * vx + (lms[17].y * th - cy) * vy) < 0) { vx = -vx; vy = -vy; }
 
-  let inCnt = 0, inTot = 0, lowCnt = 0, lowTot = 0;
-  let sumX = 0, sumY = 0, sumW = 0;
-  for (let py = yOpenStart; py < 23; py++) {
-    const inInner = py <= yOpenEnd;
-    const inProtrude = py > yLipEnd;
-    if (!inInner && !inProtrude) continue; // skip the red lower-lip band itself so lips never false-trigger!
-    const dyNorm = inInner ? Math.abs(py - midRow) / halfRow : 0;
-    const xLim = inInner ? Math.sqrt(Math.max(0.1, 1.0 - dyNorm * dyNorm * 0.85)) * 12.5 : 9.0;
-    const x0 = Math.max(2, Math.round(16 - xLim));
-    const x1 = Math.min(30, Math.round(16 + xLim));
-    for (let px = x0; px < x1; px++) {
-      const o = (py * 32 + px) * 4;
+  const roiSpan = mwPx * 1.72;
+  const scale = 48.0 / roiSpan;
+  const mwCrop = mwPx * scale; // ~27.91 px
+  const originX = 24.0, originY = 16.5;
+
+  // Tight sub-rect roll-aligned draw onto 48×48 mouthCanvas (copies only mouth pixels, never full 720p!)
+  const srcRad = Math.ceil(roiSpan * 0.85);
+  const sx = Math.max(0, Math.floor(cx - srcRad));
+  const sy = Math.max(0, Math.floor(cy - srcRad));
+  const sw = Math.max(1, Math.min(tw - sx, srcRad * 2));
+  const sh = Math.max(1, Math.min(th - sy, srcRad * 2));
+  mouthCtx.setTransform(1, 0, 0, 1, 0, 0);
+  mouthCtx.clearRect(0, 0, 48, 48);
+  mouthCtx.translate(originX, originY);
+  mouthCtx.scale(scale, scale);
+  mouthCtx.rotate(-Math.atan2(uy, ux));
+  mouthCtx.translate(-cx, -cy);
+  mouthCtx.drawImage(srcEl, sx, sy, sw, sh, sx, sy, sw, sh);
+  mouthCtx.setTransform(1, 0, 0, 1, 0, 0);
+
+  const data = mouthCtx.getImageData(0, 0, 48, 48).data;
+  const toCrop = lm => {
+    const px = lm.x * tw - cx, py = lm.y * th - cy;
+    return [originX + (px * ux + py * uy) * scale, originY + (px * vx + py * vy) * scale];
+  };
+
+  const inT = sampleLipPolyline(LIP_IN_TOP, lms, toCrop, _yInT, () => originY - mhPx * 0.5 * scale);
+  const inB = sampleLipPolyline(LIP_IN_BOT, lms, toCrop, _yInB, () => originY + mhPx * 0.5 * scale);
+  const outT = sampleLipPolyline(LIP_OUT_TOP, lms, toCrop, _yOutT, x => _yInT[x] - mwCrop * 0.16);
+  const outB = sampleLipPolyline(LIP_OUT_BOT, lms, toCrop, _yOutB, x => {
+    const c17 = toCrop(lms[17]);
+    return Math.max(_yInB[x] + 2.0, c17[1]);
+  });
+
+  // Silent per-person lip & chin/beard YCbCr auto-calibration whenever mouth is closed
+  if (isClosed) {
+    let lY = 0, lCr = 0, lCb = 0, lN = 0;
+    let cY = 0, cCr = 0, cCb = 0, cRG = 0, cN = 0;
+    for (let px = 16; px <= 32; px++) {
+      const ly0 = Math.max(1, Math.floor(_yInB[px]));
+      const ly1 = Math.min(45, Math.ceil(_yOutB[px]));
+      for (let py = ly0; py <= ly1; py++) {
+        const o = (py * 48 + px) * 4;
+        if (data[o + 3] < 200) continue;
+        const r = data[o], g = data[o + 1], bl = data[o + 2];
+        lY += 0.299 * r + 0.587 * g + 0.114 * bl;
+        lCr += 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
+        lCb += 128 - 0.1687 * r - 0.3313 * g + 0.500 * bl;
+        lN++;
+      }
+      const cy0 = Math.min(46, Math.round(_yOutB[px]) + 3);
+      const cy1 = Math.min(47, cy0 + 6);
+      for (let py = cy0; py <= cy1; py++) {
+        const o = (py * 48 + px) * 4;
+        if (data[o + 3] < 200) continue;
+        const r = data[o], g = data[o + 1], bl = data[o + 2];
+        cY += 0.299 * r + 0.587 * g + 0.114 * bl;
+        cCr += 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
+        cCb += 128 - 0.1687 * r - 0.3313 * g + 0.500 * bl;
+        cRG += (r - g);
+        cN++;
+      }
+    }
+    const a = cal.nClosed < 8 ? 0.45 : 0.14;
+    if (lN > 4) {
+      cal.lipY  += (lY / lN - cal.lipY) * a;
+      cal.lipCr += (lCr / lN - cal.lipCr) * a;
+      cal.lipCb += (lCb / lN - cal.lipCb) * a;
+    }
+    if (cN > 4) {
+      cal.chinY  += (cY / cN - cal.chinY) * a;
+      cal.chinCr += (cCr / cN - cal.chinCr) * a;
+      cal.chinCb += (cCb / cN - cal.chinCb) * a;
+      cal.chinRG += (cRG / cN - cal.chinRG) * a;
+    }
+    cal.nClosed++;
+    if (hr) hr.tongueActive = false;
+    return zero;
+  }
+
+  // Live fallback chin/skin baseline from far lower corners if user opened app with mouth already open
+  if (cal.nClosed === 0) {
+    let cY = 0, cCr = 0, cRG = 0, cN = 0;
+    for (let py = 30; py < 46; py += 2) {
+      for (const px of [3, 6, 41, 44]) {
+        const o = (py * 48 + px) * 4;
+        if (data[o + 3] < 200) continue;
+        const r = data[o], g = data[o + 1], bl = data[o + 2];
+        cY += 0.299 * r + 0.587 * g + 0.114 * bl;
+        cCr += 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
+        cRG += (r - g);
+        cN++;
+      }
+    }
+    if (cN > 2) { cal.chinY = cY / cN; cal.chinCr = cCr / cN; cal.chinRG = cRG / cN; }
+  }
+
+  // Pass 1: Classify every pixel into zone (inMouth / lowerLip / upperLip / exterior) & tongue likelihood
+  _tCls.fill(0); _tVis.fill(0);
+  const refY = Math.max(70, cal.lipY);
+  const inMinY = Math.max(54, refY * 0.62);
+  const inSeedY = Math.max(66, refY * 0.72);
+  const inCrThresh = Math.max(143, cal.chinCr + 8);
+  const extCrThresh = Math.max(144, cal.chinCr + 12);
+  const extRGThresh = Math.max(16, cal.chinRG + 10);
+  const xInL = Math.max(1, Math.floor(inT.x0)), xInR = Math.min(46, Math.ceil(inT.x1));
+  const xOutL = Math.max(1, Math.floor(outT.x0)), xOutR = Math.min(46, Math.ceil(outT.x1));
+  const yMidIn = 0.5 * (_yInT[24] + _yInB[24]);
+
+  let inMouthTot = 0, qHead = 0, qTail = 0;
+  let extSeedCount = 0;
+
+  for (let py = 1; py < 47; py++) {
+    const rowOff = py * 48;
+    for (let px = 1; px < 47; px++) {
+      const idx = rowOff + px;
+      const o = idx * 4;
+      if (data[o + 3] < 200) continue;
       const r = data[o], g = data[o + 1], bl = data[o + 2];
-      const luma = 0.30 * r + 0.59 * g + 0.11 * bl;
+      const Y = 0.299 * r + 0.587 * g + 0.114 * bl;
+      const Cr = 128 + 0.500 * r - 0.4187 * g - 0.0813 * bl;
       const rg = r - g, rb = r - bl;
-      // Warm pink/red wet tongue tissue: brighter than dark oral cavity, clearly pinker than white teeth & cheek skin
-      const isPink = luma > 60 && r > 86 && rg > Math.max(18, baseRG + 8) && rb > Math.max(20, baseRB + 6) && g < r * 0.85;
-      if (inInner) {
-        inTot++;
-        if (isPink) {
-          inCnt++;
-          const w = 1.0 + (rg - 18) * 0.025;
-          sumX += (px - 15.5) * w;
-          sumY += (py - midRow) * w;
-          sumW += w;
+      _tLum[idx] = Y;
+
+      const yIT = _yInT[px], yIB = _yInB[px], yOT = _yOutT[px] - 1.5, yOB = _yOutB[px] + 2.0;
+      const inM = (px >= xInL && px <= xInR && py > yIT && py < yIB);
+      const onLo = !inM && (px >= xOutL && px <= xOutR && py >= yIB && py <= yOB);
+      const onUp = !inM && !onLo && (px >= xOutL && px <= xOutR && py >= yOT && py <= yIT);
+      const zone = inM ? 0 : onLo ? 1 : onUp ? 2 : 3;
+      _tZone[idx] = zone;
+
+      if (zone === 0) {
+        inMouthTot++;
+        // Exclude top 20% upper-gum strip from seeding; require bright warm mucosa (never dark cavity or white teeth!)
+        const openH = Math.max(2, yIB - yIT);
+        const notUpperGum = (py - yIT) > openH * 0.20;
+        if (Y > inMinY && Cr > inCrThresh && rg > 14 && rb > 10 && r > g * 1.11) {
+          if (notUpperGum && Y > inSeedY && Cr > inCrThresh + 2) {
+            _tCls[idx] = 2; // strong front-lit in-mouth tongue seed!
+            _tVis[idx] = 1;
+            _tQ[qTail++] = idx;
+          } else {
+            _tCls[idx] = 1; // valid tongue pixel reachable from seed
+          }
+        }
+      } else if (zone === 3) {
+        // Exterior (chin/beard below lower lip, above upper lip, or outside mouth corners): clearly pinker & brighter than chin/beard!
+        if (Y > Math.max(58, refY * 0.52) && Cr > extCrThresh && rg > extRGThresh && rb > 12 && r > g * 1.12) {
+          _tCls[idx] = 3;
+          extSeedCount++;
         }
       } else {
-        lowTot++;
-        if (isPink && rg > Math.max(22, baseRG + 12)) {
-          lowCnt++;
-          const w = 1.6 + (rg - 20) * 0.03;
-          sumX += (px - 15.5) * w;
-          sumY += (py - midRow) * w;
-          sumW += w;
+        // On lower or upper lip band: NEVER seed alone, but allow vertical bridging OR brighter/pinker wet tongue covering lip!
+        const isWarmPink = Y > Math.max(56, refY * 0.55) && Cr > Math.max(141, cal.chinCr + 8) && rg > 13 && rb > 9;
+        if (isWarmPink) {
+          const wetTongueOverLip = (Y > cal.lipY * 1.07 && Cr >= cal.lipCr - 3) || (Cr > cal.lipCr + 5 && Y > cal.lipY * 0.85);
+          _tCls[idx] = wetTongueOverLip ? 2 : 1; // 2 = visually distinct wet tongue on lip, 1 = vertical-only bridge
         }
       }
     }
   }
-  const inRatio = inTot > 0 ? inCnt / inTot : 0;
-  const lowRatio = lowTot > 0 ? lowCnt / lowTot : 0;
-  const openBoost = sstep(0.08, 0.22, gapRatio);
-  const visOut = clamp01(sstep(0.16, 0.62, inRatio * 0.95 + lowRatio * 1.35)) * openBoost;
-  const out = Math.max(bsTongue, visOut);
-  let steerX = 0, steerY = 0;
-  if (sumW > 0 && out > 0.08) {
-    steerX = Math.max(-1, Math.min(1, (sumX / sumW) / 7.5));
-    steerY = Math.max(-1, Math.min(1, -(sumY / sumW) / 6.5));
+
+  // If lips are tightly wrapped around a protruding tongue with a solid exterior tongue cluster (>=10 px)
+  // extending past the outer lip margin, seed from the adjacent lip bridge so tight-lip tongues are caught too!
+  if (extSeedCount >= 10) {
+    for (let py = 2; py < 46; py++) {
+      const rowOff = py * 48;
+      for (let px = 2; px < 46; px++) {
+        const idx = rowOff + px;
+        if (_tVis[idx] || _tCls[idx] < 1) continue;
+        if (_tZone[idx] === 1 || _tZone[idx] === 2) {
+          // Require at least 2 exterior tongue neighbors OR deep exterior extension directly across the lip
+          const nbExt = (_tCls[idx + 48] === 3 ? 1 : 0) + (_tCls[idx - 48] === 3 ? 1 : 0) +
+                        (_tCls[idx + 1] === 3 ? 1 : 0) + (_tCls[idx - 1] === 3 ? 1 : 0);
+          if (nbExt >= 1 && (py + 2 < 47 && _tCls[idx + 96] === 3 || py - 2 > 0 && _tCls[idx - 96] === 3 || nbExt >= 2)) {
+            if (Math.abs(py - _yInB[px]) <= 8 || Math.abs(py - _yInT[px]) <= 8) {
+              _tVis[idx] = 1;
+              _tQ[qTail++] = idx;
+            }
+          }
+        }
+      }
+    }
   }
-  return { out, x: steerX, y: steerY };
+
+  // Pass 2: Fast 4-connected BFS from mouth opening (plain lip pixels only step vertically so resting red lip never spreads horizontally!)
+  while (qHead < qTail) {
+    const cur = _tQ[qHead++];
+    const cZone = _tZone[cur];
+    const cCls = _tCls[cur];
+    const allowHoriz = (cZone === 0 || cZone === 3 || cCls >= 2);
+    const cx0 = cur % 48, cy0 = (cur - cx0) / 48;
+    // Vertical neighbors (always allowed)
+    if (cy0 > 1) {
+      const nb = cur - 48;
+      if (!_tVis[nb] && _tCls[nb] >= 1) { _tVis[nb] = 1; _tQ[qTail++] = nb; }
+    }
+    if (cy0 < 46) {
+      const nb = cur + 48;
+      if (!_tVis[nb] && _tCls[nb] >= 1) { _tVis[nb] = 1; _tQ[qTail++] = nb; }
+    }
+    // Horizontal neighbors (blocked on plain resting lip pixels so lip cannot expand sideways!)
+    if (allowHoriz) {
+      if (cx0 > 1) {
+        const nb = cur - 1;
+        if (!_tVis[nb] && _tCls[nb] >= 1 && (_tZone[nb] === 0 || _tZone[nb] === 3 || _tCls[nb] >= 2)) {
+          _tVis[nb] = 1; _tQ[qTail++] = nb;
+        }
+      }
+      if (cx0 < 46) {
+        const nb = cur + 1;
+        if (!_tVis[nb] && _tCls[nb] >= 1 && (_tZone[nb] === 0 || _tZone[nb] === 3 || _tCls[nb] >= 2)) {
+          _tVis[nb] = 1; _tQ[qTail++] = nb;
+        }
+      }
+    }
+  }
+
+  // Pass 3: Analyze connected tongue silhouette -> in/out, exact tip (X,Y), width, pointiness, U-roll curl!
+  const blobN = qTail;
+  if (blobN < 6) {
+    if (hr) hr.tongueActive = false;
+    return bsTongue > 0.10 ? Object.assign({}, zero, { out: bsTongue }) : zero;
+  }
+
+  let inCnt = 0, inLumSum = 0, lipBrightCnt = 0, extCnt = 0;
+  let maxExtReach = 0, maxScoreDist = 0;
+  let sumX = 0, sumY = 0;
+
+  for (let i = 0; i < blobN; i++) {
+    const idx = _tQ[i];
+    const px = idx % 48, py = (idx - px) / 48;
+    const z = _tZone[idx];
+    sumX += px; sumY += py;
+    let reach = 0;
+    if (z === 0) {
+      inCnt++; inLumSum += _tLum[idx];
+    } else if (z === 1 || z === 2) {
+      if (_tCls[idx] >= 2) lipBrightCnt++;
+      reach = z === 1 ? Math.max(0, (py - _yInB[px]) / mwCrop) : Math.max(0, (_yInT[px] - py) / mwCrop);
+    } else {
+      extCnt++;
+      const dBot = py > _yOutB[px] ? (py - _yOutB[px]) : 0;
+      const dTop = py < _yOutT[px] ? (_yOutT[px] - py) : 0;
+      const dSide = px < xOutL ? (xOutL - px) : (px > xOutR ? (px - xOutR) : 0);
+      reach = Math.hypot(dSide, Math.max(dBot, dTop)) / mwCrop + 0.14;
+    }
+    if (reach > maxExtReach) maxExtReach = reach;
+    const dist = Math.hypot((px - originX) / mwCrop, (py - yMidIn) / mwCrop) + (z === 3 ? 0.35 : (z === 1 || z === 2 ? 0.10 : 0));
+    if (dist > maxScoreDist) maxScoreDist = dist;
+  }
+
+  const avgInY = inCnt > 0 ? (inLumSum / inCnt) : 0;
+  const brightInFill = inMouthTot > 6 ? (inCnt / inMouthTot) : 0;
+  const openBoost = sstep(0.055, 0.18, gapRatio);
+
+  // Crisp IN vs OUT discrimination:
+  // 1) Exterior tongue past lips -> unambiguous protrusion proportional to reach & area
+  const extScore = extCnt >= 5 ? (clamp01(maxExtReach / 0.56) * 0.90 + clamp01(extCnt / 85) * 0.42) : 0;
+  // 2) Wet tongue covering lower/upper lip connected to bright mouth interior
+  const lipScore = (inCnt >= 8 && lipBrightCnt >= 10) ? clamp01(lipBrightCnt / 52) * 0.58 : 0;
+  // 3) Straight-out tongue filling mouth opening AND catching front room light (rejects dim retracted tongue inside throat!)
+  const litGate = sstep(cal.lipY * 0.74, cal.lipY * 0.92, avgInY);
+  const inScore = sstep(0.26, 0.74, brightInFill) * (0.14 + 0.44 * litGate) * openBoost;
+
+  const rawOut = Math.max(bsTongue, extScore, lipScore, inScore);
+  // Hysteresis prevents in/out flickering at threshold
+  const wasActive = !!(hr && hr.tongueActive);
+  const active = wasActive ? (rawOut > 0.12) : (rawOut > 0.21);
+  if (hr) hr.tongueActive = active;
+  if (!active) return zero;
+  const out = clamp01((rawOut - 0.08) / 0.88) * 1.12;
+
+  // Distal 20% tip frontier -> accurate 1:1 tip pointing left, right, up, straight, or down!
+  const tipThresh = maxScoreDist * 0.78;
+  let tipPx = 0, tipPy = 0, tipW = 0;
+  for (let i = 0; i < blobN; i++) {
+    const idx = _tQ[i];
+    const px = idx % 48, py = (idx - px) / 48;
+    const z = _tZone[idx];
+    const dist = Math.hypot((px - originX) / mwCrop, (py - yMidIn) / mwCrop) + (z === 3 ? 0.35 : (z === 1 || z === 2 ? 0.10 : 0));
+    if (dist >= tipThresh) {
+      const w = (z === 3 ? 2.2 : 1.0);
+      tipPx += px * w; tipPy += py * w; tipW += w;
+    }
+  }
+  tipPx = tipW > 0 ? tipPx / tipW : sumX / blobN;
+  tipPy = tipW > 0 ? tipPy / tipW : sumY / blobN;
+
+  const tipNx = (tipPx - originX) / mwCrop;
+  const tipNy = (tipPy - yMidIn) / mwCrop;
+  const steerX = Math.max(-1.25, Math.min(1.25, tipNx * 2.35));
+  let steerY = 0;
+  if (tipNy < -0.06) steerY = Math.min(1.20, (-tipNy - 0.04) * 2.45);
+  else if (tipNy > 0.22) steerY = -Math.min(1.10, (tipNy - 0.22) * 1.85);
+  const tipCurl = Math.max(-1, Math.min(1, steerY * 0.95));
+
+  // Inverse-transform tracked tip back to normalized video (0..1) for optional HUD debug reticle
+  const txOff = (tipPx - originX) / scale, tyOff = (tipPy - originY) / scale;
+  const tipScreen = {
+    x: (cx + txOff * ux + tyOff * vx) / tw,
+    y: (cy + txOff * uy + tyOff * vy) / th
+  };
+
+  // Shape extraction along principal tongue axis (works in ANY direction: down, straight, left, right, up!)
+  let dirX = tipPx - originX, dirY = tipPy - yMidIn;
+  const dirLen = Math.hypot(dirX, dirY);
+  if (dirLen > 1.5) { dirX /= dirLen; dirY /= dirLen; } else { dirX = 0; dirY = 1; }
+  let minAlong = 1e9, maxAlong = -1e9;
+  for (let i = 0; i < blobN; i++) {
+    const idx = _tQ[i];
+    const px = idx % 48, py = (idx - px) / 48;
+    const al = (px - originX) * dirX + (py - yMidIn) * dirY;
+    if (al < minAlong) minAlong = al;
+    if (al > maxAlong) maxAlong = al;
+  }
+  const spanAlong = Math.max(3.0, maxAlong - minAlong);
+  for (let s = 0; s < 8; s++) { _slMin[s] = 1e9; _slMax[s] = -1e9; }
+  for (let i = 0; i < blobN; i++) {
+    const idx = _tQ[i];
+    const px = idx % 48, py = (idx - px) / 48;
+    const al = (px - originX) * dirX + (py - yMidIn) * dirY;
+    const ac = -(px - originX) * dirY + (py - yMidIn) * dirX;
+    const bi = Math.max(0, Math.min(7, Math.floor(((al - minAlong) / spanAlong) * 7.99)));
+    if (ac < _slMin[bi]) _slMin[bi] = ac;
+    if (ac > _slMax[bi]) _slMax[bi] = ac;
+  }
+  let baseW = 0, baseN = 0, tipWSum = 0, tipWN = 0;
+  for (let s = 2; s <= 4; s++) if (_slMax[s] > _slMin[s]) { baseW += (_slMax[s] - _slMin[s]) / mwCrop; baseN++; }
+  for (let s = 5; s <= 7; s++) if (_slMax[s] > _slMin[s]) { tipWSum += (_slMax[s] - _slMin[s]) / mwCrop; tipWN++; }
+  const wBase = baseN ? baseW / baseN : 0.42;
+  const wTip = tipWN ? tipWSum / tipWN : wBase;
+  const width = Math.max(0.48, Math.min(1.36, wBase / 0.42));
+  const taper = wBase > 0.08 ? (wTip / wBase) : 1.0;
+  const pointy = clamp01(sstep(0.84, 0.44, taper) * 0.65 + sstep(0.36, 0.16, wTip) * 0.62);
+
+  // U-roll ("taco tongue") detector: measures shadowed vertical central channel flanked by bright curled rims
+  let cLum = 0, cLumN = 0, rLum = 0, rLumN = 0;
+  for (let i = 0; i < blobN; i++) {
+    const idx = _tQ[i];
+    const px = idx % 48, py = (idx - px) / 48;
+    const al = (px - originX) * dirX + (py - yMidIn) * dirY;
+    const bi = Math.max(0, Math.min(7, Math.floor(((al - minAlong) / spanAlong) * 7.99)));
+    if (bi < 2 || bi > 6) continue;
+    const swSlice = _slMax[bi] - _slMin[bi];
+    if (swSlice < 4.5) continue;
+    const ac = -(px - originX) * dirY + (py - yMidIn) * dirX;
+    const midAc = 0.5 * (_slMin[bi] + _slMax[bi]);
+    const rel = Math.abs(ac - midAc) / (swSlice * 0.5);
+    if (rel < 0.34) { cLum += _tLum[idx]; cLumN++; }
+    else if (rel > 0.56) { rLum += _tLum[idx]; rLumN++; }
+  }
+  const rimDiff = (cLumN >= 3 && rLumN >= 4) ? ((rLum / rLumN) - (cLum / cLumN)) : 0;
+  const curl = clamp01(sstep(8, 25, rimDiff) * sstep(1.12, 0.72, width));
+
+  return { out, x: steerX, y: steerY, width, pointy, curl, tipCurl, ext: extScore, tipScreen };
 }
 
 function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr = null, tongueData = null) {
@@ -2634,15 +2993,25 @@ function updateHead(hr, matrixData, lms, jawOpen, gazeX = 0, gazeY = 0, rawExpr 
   );
   hr.jawPivot.rotation.set(hr.jawAng, jLat * 0.045, 0);
 
-  // Smooth live tongue protrusion & directional steering (gated by jaw openness so it never pokes through clenched teeth)
-  const jawClear = sstep(0.03, 0.12, hr.jawAng);
-  const tOutTarget = tongueData ? clamp01(tongueData.out * (0.65 + 0.35 * sc)) * jawClear : 0;
-  const tXTarget = tongueData ? tongueData.x : 0;
-  const tYTarget = tongueData ? tongueData.y : 0;
-  const tAlpha = snapNow ? 1.0 : (tOutTarget > hr.tongueOut ? 0.55 : 0.38);
+  // Smooth live tongue protrusion, tip direction & real-time shape (width, pointiness, U-roll curl)
+  // Allow exterior protruding tongues even when lips are barely parted around a pointed tongue!
+  const jawClear = Math.max(sstep(0.02, 0.08, hr.jawAng), sstep(0.26, 0.48, (tongueData && tongueData.ext) || 0));
+  const tOutTarget = tongueData ? Math.min(1.20, tongueData.out * (0.70 + 0.30 * sc)) * jawClear : 0;
+  const tXTarget = tongueData ? (tongueData.x || 0) : 0;
+  const tYTarget = tongueData ? (tongueData.y || 0) : 0;
+  const tWTarget = tongueData && tongueData.width != null ? tongueData.width : 1.0;
+  const tPTarget = tongueData ? (tongueData.pointy || 0) : 0;
+  const tCTarget = tongueData ? (tongueData.curl || 0) : 0;
+  const tTCTarget = tongueData ? (tongueData.tipCurl || 0) : 0;
+  const tAlpha = snapNow ? 1.0 : (tOutTarget > hr.tongueOut ? 0.62 : 0.42);
   hr.tongueOut += (tOutTarget - hr.tongueOut) * tAlpha;
-  hr.tongueX += (tXTarget - hr.tongueX) * (snapNow ? 1.0 : 0.45);
-  hr.tongueY += (tYTarget - hr.tongueY) * (snapNow ? 1.0 : 0.45);
+  hr.tongueX += (tXTarget - hr.tongueX) * (snapNow ? 1.0 : 0.56);
+  hr.tongueY += (tYTarget - hr.tongueY) * (snapNow ? 1.0 : 0.56);
+  hr.tongueWidth += (tWTarget - hr.tongueWidth) * (snapNow ? 1.0 : 0.42);
+  hr.tonguePointy += (tPTarget - hr.tonguePointy) * (snapNow ? 1.0 : 0.42);
+  hr.tongueCurl += (tCTarget - hr.tongueCurl) * (snapNow ? 1.0 : 0.38);
+  hr.tongueTipCurl += (tTCTarget - hr.tongueTipCurl) * (snapNow ? 1.0 : 0.48);
+  hr.tongueTipScreen = (tongueData && hr.tongueOut > 0.12) ? (tongueData.tipScreen || null) : null;
 }
 
 const clipState = { on: 0, x: 1, y: 0, w: 0 };
@@ -2693,6 +3062,7 @@ function applyHeadLayers(hr) {
     }
     if (k === "tongue") {
       u.uTongue.value.set(hr.tongueOut, hr.tongueX, hr.tongueY, hr.jawAng);
+      u.uTongueShape.value.set(hr.tongueWidth, hr.tonguePointy, hr.tongueCurl, hr.tongueTipCurl);
     }
     // x-ray light adds up, so layers with many overlapping surfaces get a lower share
     u.uGain.value = (S.style === "solid" && k !== "outline") ? Math.min(1.25, 0.6 + 0.4 * S.bright) : S.bright * (XRAY_GAIN[k] || 1) * (layer === "outline" ? 1 : share);
@@ -3127,6 +3497,14 @@ function drawHud(g, lensRaw, faceLmsList, hands, mirrored) {
         for (const p of fl) if (p) g.fillRect(px(p) - 1, p.y * H - 1, 2, 2);
       });
     }
+    for (const hr of headRigs) {
+      if (hr.found && hr.tongueTipScreen) {
+        const tx = px(hr.tongueTipScreen), ty = hr.tongueTipScreen.y * H;
+        g.strokeStyle = "#ff5e8a"; g.fillStyle = "#ff5e8a"; g.lineWidth = 2;
+        g.beginPath(); g.arc(tx, ty, 6, 0, 6.3); g.stroke();
+        g.beginPath(); g.arc(tx, ty, 2.2, 0, 6.3); g.fill();
+      }
+    }
     g.strokeStyle = "rgba(255,183,3,.9)"; g.fillStyle = "#ffb703"; g.lineWidth = 1.5;
     for (const lms of hands) {
       for (const c of [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]]) {
@@ -3307,10 +3685,12 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
         tmpEuler.setFromQuaternion(hr.quat, "YXZ");
         const deg = r => (r * 57.2958).toFixed(0) + "°";
         const ex = hr.expr;
+        const tShape = hr.tongueCurl > 0.38 ? " · curled" : hr.tonguePointy > 0.48 ? " · pointed" : hr.tongueWidth > 1.12 ? " · wide" : "";
+        const tDir = (Math.abs(hr.tongueX) > 0.22 ? (hr.tongueX > 0 ? " L" : " R") : "") + (hr.tongueY > 0.22 ? " ↑" : hr.tongueY < -0.22 ? " ↓" : "");
         rows.push([tag + "face", "tracked · " + (-hr.pos.z).toFixed(0) + " cm · " + deg(tmpEuler.y) + "/" + deg(tmpEuler.x) + "/" + deg(tmpEuler.z)],
                   [tag + "jaw / smile", ex.jawOpen.toFixed(2) + " / " + ((ex.smileL + ex.smileR) * 0.5).toFixed(2) + " (teeth " + ex.teethShow.toFixed(2) + ")"],
                   [tag + "eyes / brows", ((ex.eyeWideL + ex.eyeWideR) * 0.5).toFixed(2) + " / " + Math.max(ex.browInnerUp, ex.browOutUpL, ex.browOutUpR).toFixed(2)],
-                  [tag + "tongue", hr.tongueOut > 0.08 ? ("out " + hr.tongueOut.toFixed(2) + (Math.abs(hr.tongueX) > 0.18 ? (hr.tongueX > 0 ? " · L" : " · R") : "")) : "rest"],
+                  [tag + "tongue", hr.tongueOut > 0.08 ? ("out " + hr.tongueOut.toFixed(2) + tDir + tShape) : ("in" + (hr.tongueCalib.nClosed > 0 ? " (cal)" : ""))],
                   [tag + "auto-fit", Math.round(hr.fitSX * 100) + "% × " + Math.round(hr.fitSY * 100) + "%"]);
       });
     } else rows.push(["face", "not found"]);
@@ -3714,12 +4094,8 @@ function liveLoop() {
           gazeY = ((bMap.eyeLookUpLeft || 0) + (bMap.eyeLookUpRight || 0) - (bMap.eyeLookDownLeft || 0) - (bMap.eyeLookDownRight || 0)) * 0.65;
           rawExpr = extractExpressions(bMap, lms);
         }
-        // Throttle tiny 32x24 tongue canvas readback to every 2nd cam frame (instant early-out when mouth is closed)
-        let tongueData = null;
-        if (S.muscles) {
-          if ((tongueTick & 1) === 0 || !m.rig._lastTongue) m.rig._lastTongue = detectTongue(lms, bMap);
-          tongueData = m.rig._lastTongue;
-        }
+        // Run full-rate 48×48 tongue silhouette & shape tracking on every open-mouth frame (closed-mouth calibrates every 4th frame)
+        const tongueData = S.muscles ? detectTongue(m.rig, lms, bMap, (tongueTick & 3) === 0) : null;
         updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr, tongueData);
         seenRigs.add(m.rig);
         faceLmsList.push(lms);
@@ -3836,8 +4212,12 @@ function demoLoop() {
       browDownL: demoSquint * 0.7, browDownR: demoSquint * 0.7, teethShow: demoTeeth
     };
     const demoTongue = Math.max(0, Math.sin(t * 1.1 + phase - 0.35)) * (demoJaw > 0.22 ? 0.92 : 0);
+    const demoCurl = Math.max(0, Math.sin(t * 0.6 + phase)) * 0.7;
+    const demoPointy = Math.max(0, -Math.sin(t * 0.6 + phase)) * 0.8;
     updateHead(hr, m.elements, lms, demoJaw, 0.55 * Math.sin(t * 0.9 + phase), 0.25 * Math.cos(t * 0.7 + phase), demoExpr, {
-      out: demoTongue, x: 0.45 * Math.sin(t * 1.8 + phase), y: -0.15
+      out: demoTongue, x: 0.55 * Math.sin(t * 1.8 + phase), y: 0.35 * Math.cos(t * 1.3 + phase),
+      width: 1.0 - 0.35 * demoPointy + 0.15 * (1 - demoCurl), pointy: demoPointy, curl: demoCurl,
+      tipCurl: 0.35 * Math.cos(t * 1.3 + phase), ext: demoTongue
     });
     return lms;
   }

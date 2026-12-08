@@ -490,6 +490,14 @@
           <span class="acc-meta"><span class="acc-val" id="sum_data">Off</span><span class="chev">▸</span></span>
         </summary>
         <div class="acc-body" style="padding-top:8px">
+          <div class="row">
+            <label for="trackerEngine">Tracker engine</label>
+            <select id="trackerEngine">
+              <option value="auto">Auto (Fastest)</option>
+              <option value="gpu">GPU (WebGL)</option>
+              <option value="cpu">CPU (WASM SIMD)</option>
+            </select>
+          </div>
           <label class="sw"><span>Show landmark dots &amp; stats</span><input type="checkbox" id="showdata"></label>
           <pre id="data" hidden></pre>
         </div>
@@ -531,6 +539,7 @@ const DEFAULTS = { skull: true, brain: true, muscles: true, eyes: true, outline:
                    hands: true, handLigaments: true, autoFit: true,
                    peopleMode: IS_MOBILE ? "1" : "auto",
                    quality: IS_MOBILE ? "standard" : "high",
+                   trackerEngine: "auto",
                    style: "solid", bright: 1, exprScale: 1.0, real: 0.12, feather: 0.2, reveal: "whole", cut: 0.5, showdata: false,
                    fs: 1, fw: 1, fh: 1, fd: 1, fx: 0, fy: 0, fz: 0, labels: false,
                    eyeColor: "#38a8ff", eyeColorR: "#2ecc71", eyeHetero: false, eyeSize: 0.43,
@@ -578,6 +587,7 @@ function syncUI() {
   $("autoFit").checked = S.autoFit !== false;
   $("peopleMode").value = S.peopleMode || "auto";
   $("quality").value = S.quality || "high";
+  $("trackerEngine").value = S.trackerEngine || "auto";
   const ec = String(S.eyeColor || "#38a8ff").toLowerCase();
   $("eyesDot").style.background = ec;
   $("eyesDot").style.color = ec;
@@ -617,10 +627,10 @@ function syncUI() {
 function resetHeadSnaps() {
   for (const hr of headRigs) { hr.needSnap = true; hr.autoAsp = 1; }
 }
-let activeMaxFaces = 1, activeMaxHands = 2, settingTrackerCap = false;
+let activeMaxFaces = 1, activeMaxHands = IS_MOBILE ? 1 : 2, settingTrackerCap = false;
 async function setTrackerCapacity(nFaces) {
   const targetFaces = nFaces > 1 ? MAX_HEADS : 1;
-  const targetHands = nFaces > 1 ? MAX_HANDS : 2;
+  const targetHands = nFaces > 1 ? MAX_HANDS : (IS_MOBILE ? 1 : 2);
   if (targetFaces === activeMaxFaces && targetHands === activeMaxHands) return;
   if (settingTrackerCap) return;
   settingTrackerCap = true;
@@ -654,8 +664,18 @@ for (const b of $("eyeSwatches").children) b.onclick = () => { S.eyeColor = b.da
 $("autoFit").onchange = e => { S.autoFit = e.target.checked; if (S.autoFit) resetHeadSnaps(); save(); syncUI(); };
 $("peopleMode").onchange = e => { S.peopleMode = e.target.value; save(); syncUI(); applyPeopleMode(); };
 $("quality").onchange = e => { S.quality = e.target.value; save(); syncUI(); resize(); applyStyle(); };
+$("trackerEngine").onchange = async e => {
+  S.trackerEngine = e.target.value; save(); syncUI();
+  if (S.trackerEngine === "gpu" || S.trackerEngine === "cpu") {
+    await switchTrackerDelegate(S.trackerEngine.toUpperCase(), false);
+  } else {
+    try { localStorage.removeItem("xr_mp_delegate_v1"); } catch (err) {}
+    resetDelegateBench();
+    await switchTrackerDelegate("GPU", false);
+  }
+};
 $("labels").onchange = e => { S.labels = e.target.checked; save(); syncUI(); };
-$("reveal").onchange = e => { S.reveal = e.target.value; S.cut = 0.5; save(); syncUI(); };
+$("reveal").onchange = e => { S.reveal = e.target.value; S.cut = 0.5; save(); syncUI(); applyStyle(); };
 $("showdata").onchange = e => { S.showdata = e.target.checked; save(); syncUI(); };
 $("mirrorOut").onchange = e => { S.mirrorOut = e.target.checked; save(); };
 $("includeHud").onchange = e => { S.includeHud = e.target.checked; save(); };
@@ -1837,8 +1857,8 @@ function decodeMeshes() {
 }
 
 function buildScene() {
-  // preserveDrawingBuffer:false avoids a full-HD framebuffer copy every frame; disable MSAA on mobile tile GPUs for 3-4× faster fillrate!
-  renderer = new THREE.WebGLRenderer({ canvas: $("gl"), alpha: true, antialias: !IS_MOBILE, powerPreference: "high-performance", preserveDrawingBuffer: false });
+  // preserveDrawingBuffer:false avoids a full-HD framebuffer copy; on mobile use FP16 (mediump) + no MSAA for 3-4× faster GPU!
+  renderer = new THREE.WebGLRenderer({ canvas: $("gl"), alpha: true, antialias: !IS_MOBILE, precision: IS_MOBILE ? "mediump" : "highp", powerPreference: "high-performance", preserveDrawingBuffer: false });
   renderer.setClearColor(0x000000, 0);
   renderer.autoClear = false;
   handScene = new THREE.Scene();
@@ -1866,11 +1886,15 @@ function buildScene() {
       return mesh;
     };
     add("veil", geos.skin, "veil", 0x04070d, 0x04070d, -10, null, 2, null, true).material.uniforms.uFade.value = 1;
+    hr.meshes.veil.closed = true;
     add("outline", geos.skin, "outline", 0x6fb6ff, 0x6fb6ff, 1, null, 0, null, true).material.uniforms.uFade.value = 1;
     add("muscles", geos.muscles, "muscles", 0xff6b5e, 0xb5453c, 2, null, undefined, makeMuscleMat(0xff6b5e, 0xb5453c, hr.featOff));
+    hr.meshes.muscles.closed = true;
     add("cranium", geos.cranium, "skull", 0xbfe3ff, 0xe9e2cf, 3, null, undefined, makeBoneMat(0xbfe3ff, 0xe9e2cf, true, hr.featOff, true));
+    hr.meshes.cranium.closed = true;
     const jaw = add("jaw", geos.jaw, "skull", 0xbfe3ff, 0xe9e2cf, 3, hr.jawPivot, undefined, makeBoneMat(0xbfe3ff, 0xe9e2cf, false, hr.featOff, false));
     jaw.position.fromArray(META.jawPivot).multiplyScalar(-1);
+    hr.meshes.jaw.closed = true;
     // Detailed 3D eyeballs positioned at orbital centers, dynamically locked to user's real eye/iris landmarks every frame
     hr.eyeLPivot = new THREE.Group(); hr.eyeLPivot.position.set(3.023, 2.318, 2.115); hr.group.add(hr.eyeLPivot);
     hr.eyeRPivot = new THREE.Group(); hr.eyeRPivot.position.set(-3.138, 2.419, 2.166); hr.group.add(hr.eyeRPivot);
@@ -1931,19 +1955,24 @@ function eachMat(fn) {
 function applyStyle() {
   if (!renderer) return;
   const solid = S.style === "solid";
+  const hasCut = S.reveal === "left" || S.reveal === "right" || S.reveal === "top" || S.reveal === "bottom";
   eachMat((m, info) => {
-    if (info.fixedMode !== undefined) return;            // veil and outline keep their own look
+    if (info.fixedMode !== undefined) {
+      // Closed outer skin veil culls backfaces when uncut (cuts 50% veil triangles!)
+      if (info.closed) { m.side = hasCut ? THREE.DoubleSide : THREE.FrontSide; m.needsUpdate = true; }
+      return;
+    }
     if (info.isEye) {
       m.uniforms.uMode.value = solid ? 1 : 0;
       m.blending = THREE.NormalBlending;
-      m.depthTest = true; m.depthWrite = true; m.needsUpdate = true;
+      m.depthTest = true; m.depthWrite = true; m.side = THREE.FrontSide; m.needsUpdate = true;
       return;
     }
     m.uniforms.uMode.value = solid ? 1 : 0;
     m.blending = solid ? THREE.NormalBlending : THREE.AdditiveBlending;
     m.depthTest = solid; m.depthWrite = solid;
-    // Closed 3D meshes cull backfaces in Solid mode (2× less fragment overdraw, zero visual change!)
-    if (info.closed || info.layer === "brain") m.side = solid ? THREE.FrontSide : THREE.DoubleSide;
+    // Closed outward-wound 3D meshes cull backfaces in Solid mode when uncut (50% fewer triangles & fragment overdraw!)
+    if (info.closed || info.layer === "brain") m.side = (solid && !hasCut) ? THREE.FrontSide : THREE.DoubleSide;
     m.needsUpdate = true;
   });
 }
@@ -1955,7 +1984,7 @@ function resize() {
   // Cap mobile internal WebGL canvas cleanly (portrait or landscape) so mobile GPUs sustain 30-60 fps effortlessly!
   let rw, rh;
   if (IS_MOBILE) {
-    const maxSide = S.quality === "ultra" ? 840 : S.quality === "high" ? 720 : 600;
+    const maxSide = S.quality === "ultra" ? 800 : S.quality === "high" ? 640 : 480;
     if (srcAr >= 1) { rw = maxSide; rh = Math.max(2, Math.round(maxSide / srcAr)); }
     else { rh = maxSide; rw = Math.max(2, Math.round(maxSide * srcAr)); }
   } else if (srcAr >= out.w / out.h) {
@@ -1989,7 +2018,7 @@ function resize() {
       lensCanvas.width = W; lensCanvas.height = H;
     }
   }
-  const th = IS_MOBILE ? 180 : 240, tw = Math.max(140, Math.round(th * srcAr));
+  const th = IS_MOBILE ? 160 : 240, tw = Math.max(120, Math.round(th * srcAr));
   if (trackCanvas.width !== tw || trackCanvas.height !== th) {
     trackCanvas.width = tw; trackCanvas.height = th;
   }
@@ -2981,7 +3010,7 @@ function compositeOutput(lensRaw, faceLmsList, hands) {
 }
 
 const mIdxRef = { v: 0 }, tIdxRef = { v: 0 }, cIdxRef = { v: 0 };
-let avgFrameMs = 0;
+let avgRenderMs = 0;
 function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
   frameNo++;
   // hands (up to 4 hands across 2 people, stably matched, tissues batched into 3 GPU InstancedMeshes!)
@@ -3099,8 +3128,8 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
     if (hands[0]) rows.push(["index fingertip", (1 - hands[0][8].x).toFixed(2) + ", " + hands[0][8].y.toFixed(2)]);
     const pm = S.peopleMode || "auto";
     const pTxt = pm === "auto" ? ("Auto (" + activeMaxFaces + "P)") : (pm + "P");
-    rows.push(["perf", fps + " render fps · " + camFps + " cam fps · " + avgTrackMs.toFixed(1) + " ms (" + faceDelegate + ")"],
-              ["mode", pTxt + " · " + (S.style === "solid" ? "Solid" : "X-ray")]);
+    rows.push(["perf", fps + " fps · cam " + camFps + " · trk " + avgTrackMs.toFixed(1) + " ms (" + faceDelegate + ") · rnd " + avgRenderMs.toFixed(1) + " ms"],
+              ["mode", pTxt + " · " + (S.style === "solid" ? "Solid" : "X-ray") + (IS_MOBILE ? " · Mobile" : "")]);
     $("data").textContent = rows.map(r => pad(r[0]) + r[1]).join("\n");
   }
 
@@ -3111,7 +3140,7 @@ function renderFrame(now, faceLmsList, hands, sides, frameStartMs) {
   }
   if (frameStartMs) {
     const dt = performance.now() - frameStartMs;
-    avgFrameMs = avgFrameMs ? (avgFrameMs * 0.85 + dt * 0.15) : dt;
+    avgRenderMs = avgRenderMs ? (avgRenderMs * 0.85 + dt * 0.15) : dt;
   }
 
   frames++;
@@ -3358,16 +3387,16 @@ async function refreshCameras(activeDeviceId) {
 
 async function openCameraStream(preferredDeviceId, facingOverride) {
   const out = parseOutRes();
-  const reqW = IS_MOBILE ? Math.min(out.w, 640) : out.w;
-  const reqH = IS_MOBILE ? Math.min(out.h, 480) : out.h;
-  const reqFps = IS_MOBILE ? 30 : 60;
+  const reqW = IS_MOBILE ? Math.min(out.w, 480) : out.w;
+  const reqH = IS_MOBILE ? Math.min(out.h, 360) : out.h;
+  const reqFps = 60;
   if (facingOverride) mobileFacing = facingOverride;
   if (activeStream) {
     for (const tr of activeStream.getTracks()) tr.stop();
     activeStream = null;
   }
-  const wCon = IS_MOBILE ? { ideal: reqW, max: 960 } : { ideal: reqW };
-  const hCon = IS_MOBILE ? { ideal: reqH, max: 960 } : { ideal: reqH };
+  const wCon = IS_MOBILE ? { ideal: reqW, max: 640 } : { ideal: reqW };
+  const hCon = IS_MOBILE ? { ideal: reqH, max: 640 } : { ideal: reqH };
   const constraints = {
     video: (preferredDeviceId && !facingOverride)
       ? { deviceId: { exact: preferredDeviceId }, width: wCon, height: hCon, frameRate: { ideal: reqFps } }
@@ -3438,14 +3467,53 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
 // ------------------------------ start-up ------------------------------
 let faceTracker = null, handTracker = null, faceDetector = null, mpVision = null, mpFiles = null, loadingFaceDet = false;
 let faceDelegate = "GPU", handDelegate = "GPU", detDelegate = "GPU", camFps = 0, avgTrackMs = 0;
+let delegateBench = { stage: 0, n: 0, sum: 0, gpuMs: 0, switching: false };
+function resetDelegateBench() { delegateBench = { stage: 0, n: 0, sum: 0, gpuMs: 0, switching: false }; }
+
+async function createTrackersWithDelegate(prefDel) {
+  const tryOrder = prefDel === "CPU" ? ["CPU", "GPU"] : ["GPU", "CPU"];
+  const mkFace = d => mpVision.FaceLandmarker.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: FACE_MODEL, delegate: d },
+    runningMode: "VIDEO", numFaces: activeMaxFaces, outputFacialTransformationMatrixes: true, outputFaceBlendshapes: true });
+  const mkHand = d => mpVision.HandLandmarker.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: HAND_MODEL, delegate: d },
+    runningMode: "VIDEO", numHands: activeMaxHands });
+  let nf = null, nfDel = tryOrder[0];
+  try { nf = await mkFace(tryOrder[0]); nfDel = tryOrder[0]; }
+  catch (e) { nf = await mkFace(tryOrder[1]); nfDel = tryOrder[1]; }
+  let nh = null, nhDel = tryOrder[0];
+  try {
+    try { nh = await mkHand(tryOrder[0]); nhDel = tryOrder[0]; }
+    catch (e) { nh = await mkHand(tryOrder[1]); nhDel = tryOrder[1]; }
+  } catch (e) { nh = null; }
+  return { nf, nfDel, nh, nhDel };
+}
+
+async function switchTrackerDelegate(targetDel, persist = true) {
+  if (!mpVision || !mpFiles || delegateBench.switching) return;
+  delegateBench.switching = true;
+  settingTrackerCap = true;
+  try {
+    const oldF = faceTracker, oldH = handTracker;
+    const { nf, nfDel, nh, nhDel } = await createTrackersWithDelegate(targetDel);
+    faceTracker = nf; faceDelegate = nfDel;
+    handTracker = nh; handDelegate = nhDel;
+    try { if (oldF && oldF.close) oldF.close(); } catch (e) {}
+    try { if (oldH && oldH.close) oldH.close(); } catch (e) {}
+    if (persist) { try { localStorage.setItem("xr_mp_delegate_v1", nfDel); } catch (e) {} }
+  } catch (e) {}
+  settingTrackerCap = false;
+  delegateBench.switching = false;
+  avgTrackMs = 0;
+}
+
 async function ensureFaceDetector() {
   if (faceDetector || loadingFaceDet || !mpVision || !mpFiles) return;
   loadingFaceDet = true;
   try {
     const mkDet = d => mpVision.FaceDetector.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: FACE_DET_MODEL, delegate: d },
       runningMode: "VIDEO", minDetectionConfidence: 0.55 });
-    try { faceDetector = await mkDet("GPU"); detDelegate = "GPU"; }
-    catch (e) { faceDetector = await mkDet("CPU"); detDelegate = "CPU"; }
+    const pref = faceDelegate === "CPU" ? "CPU" : "GPU";
+    try { faceDetector = await mkDet(pref); detDelegate = pref; }
+    catch (e) { const alt = pref === "CPU" ? "GPU" : "CPU"; faceDetector = await mkDet(alt); detDelegate = alt; }
   } catch (e) { faceDetector = null; }
   loadingFaceDet = false;
 }
@@ -3453,18 +3521,17 @@ async function loadTrackers() {
   mpVision = await import(MP + "/vision_bundle.mjs");
   mpFiles = await mpVision.FilesetResolver.forVisionTasks(MP + "/wasm");
   activeMaxFaces = S.peopleMode === "2" ? MAX_HEADS : 1;
-  activeMaxHands = activeMaxFaces > 1 ? MAX_HANDS : 2;
-  const mkFace = d => mpVision.FaceLandmarker.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: FACE_MODEL, delegate: d },
-    runningMode: "VIDEO", numFaces: activeMaxFaces, outputFacialTransformationMatrixes: true, outputFaceBlendshapes: true });
-  const mkHand = d => mpVision.HandLandmarker.createFromOptions(mpFiles, { baseOptions: { modelAssetPath: HAND_MODEL, delegate: d },
-    runningMode: "VIDEO", numHands: activeMaxHands });
-  try { faceTracker = await mkFace("GPU"); faceDelegate = "GPU"; }
-  catch (e) { faceTracker = await mkFace("CPU"); faceDelegate = "CPU"; }
-  try {
-    try { handTracker = await mkHand("GPU"); handDelegate = "GPU"; }
-    catch (e) { handTracker = await mkHand("CPU"); handDelegate = "CPU"; }
-  } catch (e) { handTracker = null; }                      // the head view still works without hand tracking
-  // On desktop (or when Auto mode is active), load tiny 224 KB BlazeFace detector for automatic 1P -> 2P detection
+  activeMaxHands = activeMaxFaces > 1 ? MAX_HANDS : (IS_MOBILE ? 1 : 2);
+  let cachedDel = "";
+  try { cachedDel = localStorage.getItem("xr_mp_delegate_v1") || ""; } catch (e) {}
+  const eng = S.trackerEngine || "auto";
+  const prefDel = eng === "cpu" ? "CPU" : eng === "gpu" ? "GPU" : (IS_MOBILE && cachedDel ? cachedDel : "GPU");
+  const { nf, nfDel, nh, nhDel } = await createTrackersWithDelegate(prefDel);
+  faceTracker = nf; faceDelegate = nfDel;
+  handTracker = nh; handDelegate = nhDel;
+  // On mobile in Auto mode (not yet benchmarked), let liveLoop benchmark GPU vs CPU (XNNPACK SIMD) automatically!
+  if (!IS_MOBILE || eng !== "auto" || cachedDel) delegateBench.stage = 3;
+  // On desktop (or when Auto people mode is active), load tiny 224 KB BlazeFace detector for automatic 1P -> 2P detection
   if (!IS_MOBILE || (S.peopleMode || "auto") === "auto") await ensureFaceDetector();
   syncUI();
 }
@@ -3493,58 +3560,103 @@ function liveLoop() {
     const maxHands = activeMaxHands;
     let faceLmsList = [], hands = cachedHands, sides = cachedSides;
     try {
-      // Zero-copy GPU path: feed <video> straight into GPU MediaPipe; only blit to small trackCanvas if a tracker fell back to CPU
-      if (faceDelegate === "CPU" || (handTracker && handDelegate === "CPU")) {
+      // On mobile, INTERLEAVE hand tracking on its own alternating frame (NEVER running face + hand back-to-back in 1 frame!)
+      let runHandNow = false;
+      const wantHands = !!(handTracker && (S.hands || S.reveal === "lens" || S.showdata));
+      if (wantHands) {
+        handTick++;
+        const handActive = (now - lastHandSeenAt) < 1200;
+        const activeDiv = IS_MOBILE ? 3 : 2;
+        const idleDiv = IS_MOBILE ? 12 : 6;
+        runHandNow = handActive ? (handTick % activeDiv === 0) : (handTick % idleDiv === 0);
+      } else {
+        cachedHands = []; cachedSides = []; hands = []; sides = [];
+      }
+      const runFaceNow = !(IS_MOBILE && runHandNow && lastFaceLmsList.length > 0);
+
+      // Zero-copy GPU path: feed <video> straight into GPU MediaPipe; only blit to compact trackCanvas when running on CPU delegate
+      const needCpuCanvas = (runFaceNow && faceDelegate === "CPU") || (runHandNow && handDelegate === "CPU");
+      if (needCpuCanvas) {
         trackCtx.drawImage(video, 0, 0, trackCanvas.width, trackCanvas.height);
       }
       const faceSrc = faceDelegate === "GPU" ? video : trackCanvas;
       const handSrc = handDelegate === "GPU" ? video : trackCanvas;
 
-      const fr = faceTracker.detectForVideo(faceSrc, ts);
-      const dets = [];
-      const fls = fr.faceLandmarks || [];
-      const mats = fr.facialTransformationMatrixes || [];
-      const bss = fr.faceBlendshapes || [];
-      for (let i = 0; i < Math.min(fls.length, maxFaces); i++) {
-        if (fls[i] && mats[i]) dets.push({ lms: fls[i], mat: mats[i], bs: bss[i] });
-      }
-      const allowedRigs = headRigs.slice(0, maxFaces);
-      const matched = matchFacesToRigs(dets, allowedRigs);
-      const seenRigs = new Set();
-      for (const m of matched) {
-        const { lms, mat, bs } = m.det;
-        let jaw = 0, gazeX = 0, gazeY = 0, rawExpr = null, bMap = null;
-        if (bs) {
-          bMap = {};
-          for (const c of bs.categories) bMap[c.categoryName] = c.score;
-          jaw = bMap.jawOpen || 0;
-          gazeX = ((bMap.eyeLookOutLeft || 0) + (bMap.eyeLookInRight || 0) - (bMap.eyeLookInLeft || 0) - (bMap.eyeLookOutRight || 0)) * 0.65;
-          gazeY = ((bMap.eyeLookUpLeft || 0) + (bMap.eyeLookUpRight || 0) - (bMap.eyeLookDownLeft || 0) - (bMap.eyeLookDownRight || 0)) * 0.65;
-          rawExpr = extractExpressions(bMap, lms);
-        }
-        updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr);
-        seenRigs.add(m.rig);
-        faceLmsList.push(lms);
-      }
-      for (const hr of headRigs) {
-        if (!seenRigs.has(hr)) {
-          if (hr.id >= maxFaces) {
-            hr.found = false; hr.lostAt = 0;
-          } else if (hr.found) {
-            if (!hr.lostAt) hr.lostAt = now;
-            if (now - hr.lostAt > 250) hr.found = false;
+      if (runFaceNow) {
+        const tf0 = performance.now();
+        const fr = faceTracker.detectForVideo(faceSrc, ts);
+        const faceMs = performance.now() - tf0;
+        // Mobile GPU <-> CPU (WASM XNNPACK SIMD) auto-tuner: if GPU WebGL2 stalls >24ms (e.g. PowerVR readPixels),
+        // benchmark CPU SIMD for 10 frames and lock in whichever delegate is genuinely faster for this phone!
+        if (IS_MOBILE && (S.trackerEngine || "auto") === "auto" && delegateBench.stage < 3 && !delegateBench.switching) {
+          delegateBench.n++;
+          if (delegateBench.n > 3) delegateBench.sum += faceMs; // skip 3 warmup frames
+          if (delegateBench.n >= 13) {
+            const avg = delegateBench.sum / 10;
+            if (delegateBench.stage === 0) {
+              delegateBench.gpuMs = avg;
+              if (avg > 24 && faceDelegate === "GPU") {
+                delegateBench.stage = 1; delegateBench.n = 0; delegateBench.sum = 0;
+                switchTrackerDelegate("CPU", false);
+              } else {
+                delegateBench.stage = 3;
+                try { localStorage.setItem("xr_mp_delegate_v1", faceDelegate); } catch (e) {}
+              }
+            } else if (delegateBench.stage === 1) {
+              delegateBench.stage = 3;
+              if (avg < delegateBench.gpuMs * 0.92) {
+                try { localStorage.setItem("xr_mp_delegate_v1", "CPU"); } catch (e) {}
+              } else {
+                switchTrackerDelegate("GPU", true);
+              }
+            }
           }
         }
+        const dets = [];
+        const fls = fr.faceLandmarks || [];
+        const mats = fr.facialTransformationMatrixes || [];
+        const bss = fr.faceBlendshapes || [];
+        for (let i = 0; i < Math.min(fls.length, maxFaces); i++) {
+          if (fls[i] && mats[i]) dets.push({ lms: fls[i], mat: mats[i], bs: bss[i] });
+        }
+        const allowedRigs = headRigs.slice(0, maxFaces);
+        const matched = matchFacesToRigs(dets, allowedRigs);
+        const seenRigs = new Set();
+        for (const m of matched) {
+          const { lms, mat, bs } = m.det;
+          let jaw = 0, gazeX = 0, gazeY = 0, rawExpr = null, bMap = null;
+          if (bs) {
+            bMap = {};
+            for (const c of bs.categories) bMap[c.categoryName] = c.score;
+            jaw = bMap.jawOpen || 0;
+            gazeX = ((bMap.eyeLookOutLeft || 0) + (bMap.eyeLookInRight || 0) - (bMap.eyeLookInLeft || 0) - (bMap.eyeLookOutRight || 0)) * 0.65;
+            gazeY = ((bMap.eyeLookUpLeft || 0) + (bMap.eyeLookUpRight || 0) - (bMap.eyeLookDownLeft || 0) - (bMap.eyeLookDownRight || 0)) * 0.65;
+            rawExpr = extractExpressions(bMap, lms);
+          }
+          updateHead(m.rig, mat.data, lms, jaw, gazeX, gazeY, rawExpr);
+          seenRigs.add(m.rig);
+          faceLmsList.push(lms);
+        }
+        for (const hr of headRigs) {
+          if (!seenRigs.has(hr)) {
+            if (hr.id >= maxFaces) {
+              hr.found = false; hr.lostAt = 0;
+            } else if (hr.found) {
+              if (!hr.lostAt) hr.lostAt = now;
+              if (now - hr.lostAt > 250) hr.found = false;
+            }
+          }
+        }
+        lastFaceLmsList = faceLmsList;
       }
-      lastFaceLmsList = faceLmsList;
 
       // Auto 1P <-> 2P: probe at ~0.8 Hz with tiny BlazeFace when solo; seamlessly upgrade to 2P when 2nd person appears,
       // and drop back to blazing-fast 1P ROI tracking 5s after the 2nd person leaves.
-      if ((S.peopleMode || "auto") === "auto") {
+      if ((S.peopleMode || "auto") === "auto" && runFaceNow) {
         if (activeMaxFaces === 1 && faceDetector && (now - lastAutoProbeAt) > 1200) {
           lastAutoProbeAt = now;
           try {
-            if (detDelegate === "CPU" && faceDelegate !== "CPU" && !(handTracker && handDelegate === "CPU")) {
+            if (detDelegate === "CPU" && !needCpuCanvas) {
               trackCtx.drawImage(video, 0, 0, trackCanvas.width, trackCanvas.height);
             }
             const fd = faceDetector.detectForVideo(detDelegate === "GPU" ? video : trackCanvas, ts);
@@ -3554,30 +3666,19 @@ function liveLoop() {
             }
           } catch (e) {}
         } else if (activeMaxFaces >= 2) {
-          if (faceLmsList.length >= 2) lastTwoFaceAt = now;
+          if (lastFaceLmsList.length >= 2) lastTwoFaceAt = now;
           else if (lastTwoFaceAt && (now - lastTwoFaceAt) > 5000) setTrackerCapacity(1);
         }
       }
 
-      // Staggered HandLandmarker: desktop every 2nd/6th cam frame; mobile every 4th/14th cam frame to prevent mobile GPU stalls!
-      if (handTracker && (S.hands || S.reveal === "lens" || S.showdata)) {
-        handTick++;
-        const handActive = (now - lastHandSeenAt) < 1200;
-        const activeDiv = IS_MOBILE ? 4 : 2;
-        const idleDiv = IS_MOBILE ? 14 : 6;
-        const runHand = handActive ? (handTick % activeDiv === 0) : (handTick % idleDiv === 0);
-        if (runHand) {
-          const hr = handTracker.detectForVideo(handSrc, ts);
-          cachedHands = (hr.landmarks || []).slice(0, maxHands);
-          const hd = hr.handedness || hr.handednesses || [];
-          cachedSides = cachedHands.map((h, i) => !!(hd[i] && hd[i][0] && hd[i][0].categoryName === "Left"));
-          if (cachedHands.length) lastHandSeenAt = now;
-        }
-        hands = cachedHands;
-        sides = cachedSides;
-      } else {
-        cachedHands = []; cachedSides = []; hands = []; sides = [];
+      if (wantHands && runHandNow) {
+        const hr = handTracker.detectForVideo(handSrc, ts);
+        cachedHands = (hr.landmarks || []).slice(0, maxHands);
+        const hd = hr.handedness || hr.handednesses || [];
+        cachedSides = cachedHands.map((h, i) => !!(hd[i] && hd[i][0] && hd[i][0].categoryName === "Left"));
+        if (cachedHands.length) lastHandSeenAt = now;
       }
+      if (wantHands) { hands = cachedHands; sides = cachedSides; }
     } catch (e) { say("The tracker hit an error: " + e.message, "bad"); return false; }
 
     const trkMs = performance.now() - t0;
@@ -3599,7 +3700,7 @@ function liveLoop() {
     // Mobile: render strictly on new camera frames (or UI edits) instead of spinning 120 Hz on duplicate frames and stalling the phone GPU!
     if (!IS_MOBILE || gotFrame || needRedraw) {
       needRedraw = false;
-      renderFrame(now, lastFaceLmsList, cachedHands, cachedSides, now);
+      renderFrame(now, lastFaceLmsList, cachedHands, cachedSides, performance.now());
     }
   }
   liveStepFn = step;
